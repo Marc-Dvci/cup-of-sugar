@@ -1,6 +1,6 @@
 /* check SECONDS PROCESSES: processes that share memory, locks, pipes and files, and move from processor to processor, checking all they
    read. What each did it also counts by itself: at the end the shared counts must be the sum. Prints a line a second to /tmp/check.log,
-   and "CHECK over" with what was wrong at the end; it lives through whatever happens to the processors it runs on. */
+   and "CHECK over" with what was wrong at the end; it lives through whatever happens to the processors it runs on. SIGTERM ends it before its time. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -75,14 +75,16 @@ static void work(int id, int in, int out) {
 	}
 	_exit(0);
 }
+static volatile sig_atomic_t enough;
+static void stop(int s) { enough = s; }
 int main(int c, char **v) {
 	int seconds = atoi(v[1]); n = atoi(v[2]); s = mmap(0, sizeof *s, 3, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_setpshared(&a, PTHREAD_PROCESS_SHARED); pthread_mutexattr_setrobust(&a, PTHREAD_MUTEX_ROBUST);
 	for (int i = 0; i < 8; i++) pthread_mutex_init(&s->records[i].lock, &a); pthread_mutex_init(&s->says, &a);
 	int pipes[MOST][2]; for (int i = 0; i < n; i++) if (pipe(pipes[i])) return 9;
 	pid_t p[MOST]; for (int i = 0; i < n; i++) if (!(p[i] = fork())) work(i, pipes[i][0], pipes[(i + 1) % n][1]);
-	uint64_t before = 0; int died = 0;
-	for (int t = 0; t < seconds; t++) {
+	uint64_t before = 0; int died = 0; signal(SIGTERM, stop);
+	for (int t = 0; t < seconds && !enough; t++) {
 		sleep(1); uint64_t steps = 0, bad = 0, back = 0; for (int i = 0; i < n; i++) { steps += s->each[i].steps; bad += s->each[i].wrong; if (s->each[i].back_ns > back) back = s->each[i].back_ns; }
 		FILE *f = fopen("/tmp/check.log", "w"); if (f) { fprintf(f, "second %d: %lu steps/s, %lu wrong, clock back %lu ns, %s\n", t, steps - before, bad, back, s->last); fclose(f); } before = steps;
 	}

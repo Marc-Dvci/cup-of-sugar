@@ -103,7 +103,8 @@ interrupts each, to unmap nothing. Virtax 0.1.24 ended this for the pages of a p
 ([`first-writes.rs`](tests/first-writes.rs), in this repository's checks). With my patch, one bit for each page says whether anything was ever mapped *there*, and they make none.
 It has nothing to do with borrowing and stands alone, 27 lines against Virtax's module ([`0001`](patches/0001-The-first-write-to-a-page-interrupts-no-processor-th.patch)).
 Eight programs that fill 5 GB of new memory on a machine that has just started ([`fresh.c`](tests/fresh.c)) take 6.7 s with the module of 0.1.23 and 2.8 s with this patch, and the host's processors
-interrupt each other 4,300 times instead of 5.6 million (medians of three runs each, 8 processors).
+interrupt each other 4,300 times instead of 5.6 million (medians of three runs each, 8 processors). On the official 0.1.26 the same takes 7.4 s, and 2.6 s with three of its lines changed
+([`zero-page-0.1.26.patch`](tests/zero-page-0.1.26.patch)).
 
 **KVM's log of written pages can lose a write, and then every write after it.** Settlements read which pages changed from KVM's dirty rings. KVM may take a processor off its core in the middle
 of logging a page, and just then it writes a mark of its own into the machine's memory ("this processor is not running"), which it logs too, in the same slot. One write is lost, the ring is
@@ -128,12 +129,14 @@ Everything else a machine can do still works while it straddles: `capture`, `res
 ## Tested
 
 On two rented servers (AWS c8i.4xlarge, 16 threads each, in one placement group), on the release built from these patches as described below; the comparison of memories and Virtax's own tests ran on builds of the same source made for tests. The logs are in [`results`](results).
+Both servers are virtual machines themselves, so KVM is nested in every figure on this page, and each exit and each flush costs more than on hardware of one's own.
 
 | What | Result |
 |---|---|
 | Every state a page can reach, and thirteen broken rules ([`broken-rules.sh`](tests/broken-rules.sh), in this repository's checks too) | 32,266 states hold, 13 of 13 caught |
 | Everything Virtax does to a running machine, done to one that straddles ([`whole.sh`](tests/whole.sh)): capture, resize, plug, pause, hibernate, the lender killed, moved onto its lender | 9,737,513 checked steps, 0 wrong |
 | Eight TCP connections held open through 20 borrows, the lender killed in 9 of them ([`talk.sh`](tests/talk.sh)) | 1,752,289 checked answers, 0 wrong, no connection broken |
+| One machine on [one server](#on-one-server-in-about-a-minute), its lender lost 1,000 times: 900 times killed, 100 times frozen ([`one-server.sh`](tests/one-server.sh), [its log](results/one-server-1000.txt)) | 26,124,348 checked steps inside and 13,856,578 checked answers over eight TCP connections, 0 wrong, none broken, never started again; on its own processors again within 0.3 s of a kill and 1.3 s of a silence |
 | Eight stays of 75 s under sixteen video encoders or sixteen `xz`, the lender compiling beside them, with a module that compares the memory of both servers as each stay ends ([`compare-memory.patch`](tests/compare-memory.patch)) | 0 pages differ |
 | Twenty borrows under sixteen video encoders and the checker, 12 given back and the lender killed in 8 ([`often.sh`](tests/often.sh)) | 0 wrong, the machine never restarted |
 | The lending server reset three times in the middle of the work (`sysrq b`), the checker running on eight processors of its own and eight borrowed ([`reset.sh`](tests/reset.sh)) | 0 wrong; eight processors again after 1.2 to 1.4 s; borrows again by itself once the server is back |
@@ -156,6 +159,35 @@ Medians of three rounds; guarded video ran once, and unguarded video took betwee
 | threads on one lock, s | 1.3 | 2.2 (0.60×) | 2.3 (0.58×) | 3.1 (0.43×) |
 
 ## Run it
+
+### On one server, in about a minute
+
+No cluster and no second server: two of Virtax's monitors run side by side, and the second plays the lender. One machine borrows two processors, works on all four, and loses its lender, twenty
+times over. `check.c` works inside it all along and eight checked TCP connections stay open from outside. It needs x86-64, `/dev/kvm` and Linux 6.17 or later, here on Ubuntu 26.04:
+
+```bash
+sudo apt install -y build-essential linux-headers-$(uname -r) busybox-static e2fsprogs iproute2 curl
+git clone https://github.com/Marc-Dvci/cup-of-sugar && cd cup-of-sugar
+sudo tests/one-server.sh                                     # 20 losses; it fetches 22 MB and takes its module out again
+```
+
+```text
+building the host module for 7.0.0-1021-aws
+one machine: 2 processors of its own, 2 to borrow; second 0: 148897 steps/s, 0 wrong
+10 lenders lost in 21 s; the machine runs on: second 21: 3703 steps/s, 0 wrong
+20 lenders lost in 40 s; the machine runs on: second 39: 235 steps/s, 0 wrong
+
+20 of 20 losses survived in 40 s, by one machine that never started again
+  its own processors alone again after a kill:   half within 78 ms, all within 111
+  after a lender that fell silent:               half within 1014 ms, all within 1037   (home waits for a second of silence)
+  between the two meanwhile:                      29000 settlements, 693368 pages
+  inside:  CHECK over: all right: 1132011 steps, 45280440 additions, 282633 turns, 0 wrong, 0 died, clock back 0 ns at most
+  outside: TALK over: 8 connections, 713618 answers, 0 wrong, 0 broke, the longest answer took 948094 us
+```
+
+`UNGUARDED=1` before it shows what the guard is for: the machine ends with its first lender.
+
+### On two servers
 
 Two servers with x86-64, KVM and Linux 6.17 or later, and passwordless `sudo` over SSH, as for any Virtax worker, and an NVMe-oF pool both reach ([`tools/pool`](tools/pool) makes one out of a file).
 
@@ -185,6 +217,13 @@ guest/linux/straddle/build ~/straddle-kernel                 # the second guest 
 Then, with the `vx` of that release, the commands at the top of this page. `tests/whole.sh MACHINE 2`, `tests/talk.sh MACHINE PEER`, `tests/often.sh MACHINE` and `tests/reset.sh MACHINE` (which resets the
 lender's host) repeat the checks above on your own two workers, and `tests/jobs.sh`, inside a machine, the timings.
 
+### What it needs
+
+- Both servers are x86-64 with KVM. Mine were two of the same type.
+- The machine is made with room to borrow (`--borrows`), since it then boots the second guest kernel. It borrows from one other worker at a time.
+- The two servers share a private network. A secret made for each loan opens the connections between them; the pages themselves travel as they are, not encrypted.
+- Borrowing pays for work that keeps to its own memory. [The table](#speed) has what does not: a database, a lock that all threads fight over.
+
 ## What is new
 
 All of it was written during the hackathon, from 27 December 2026 on, against Virtax at commit `f7d0ce586`:
@@ -198,9 +237,6 @@ Running one machine on several servers is an old wish. [GiantVM](https://github.
 [FragVisor](https://ssrg.ece.vt.edu/papers/eurosys23.pdf) moves processors between servers while the machine runs, over InfiniBand. FragVisor's checkpoints stop every processor of the machine,
 and it leaves a server that is about to fail before it does. Cup of Sugar works over the Ethernet between two ordinary servers and expects the lender to vanish without a word. The rule that
 makes this possible, show nothing you could not go on from, is the one [Remus](https://www.usenix.org/legacy/event/nsdi08/tech/full_papers/cully/cully_html/index.html) used in 2008 to keep a twin of a whole machine.
-
-In this hackathon, [rmonsur/straddle](https://github.com/rmonsur/straddle) starts a machine with one processor and half its memory on each of two servers. Cup of Sugar lends processors to a machine that is
-already running, takes them back, and goes on when the lender is lost.
 
 ## Licence
 

@@ -1,5 +1,5 @@
 name: checks
-on: [push, workflow_dispatch]
+on: [push, public, workflow_dispatch]
 permissions:
   contents: read
 env:
@@ -9,6 +9,7 @@ env:
 jobs:
   rules:
     name: every state of the page rules, and thirteen broken rules
+    if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -21,6 +22,7 @@ jobs:
       - run: zig test source/worker/kernel/zig/Keeping.zig
   patches:
     name: the patches on Virtax, and the VMM's tests on KVM
+    if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -43,13 +45,16 @@ jobs:
           cd worker/vmm && sudo "$program" --include-ignored straddle
   first-writes:
     name: unmaps for 4,096 first writes (${{ matrix.tree }})
+    if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
         include:
           - { tree: "0.1.23", commit: f7d0ce586aff58cce5ab99763cbe4f42e5c55f2f, unmaps: 4096 }
           - { tree: "main of 29 December", commit: 8e08ce98fc357c2dd5872b840cc93d31c9cedfe9, unmaps: 4096 }
-          - { tree: "0.1.23 with patch 0001", commit: f7d0ce586aff58cce5ab99763cbe4f42e5c55f2f, patch: true, unmaps: 0 }
+          - { tree: "0.1.23 with patch 0001", commit: f7d0ce586aff58cce5ab99763cbe4f42e5c55f2f, patch: patches/0001-*.patch, unmaps: 0 }
+          - { tree: "0.1.26", commit: e16fa162809ef631bdc10aac1d9501f014ade150, unmaps: 4096 }
+          - { tree: "0.1.26 with three lines changed", commit: e16fa162809ef631bdc10aac1d9501f014ade150, patch: tests/zero-page-0.1.26.patch, unmaps: 0 }
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -59,7 +64,7 @@ jobs:
       - name: Virtax and the test
         run: |
           git clone -q https://github.com/boxd-sh/virtax && cd virtax && git checkout -q ${{ matrix.commit }}
-          [ -z "${{ matrix.patch }}" ] || git apply --whitespace=nowarn ../here/patches/0001-*.patch
+          [ -z "${{ matrix.patch }}" ] || git apply --whitespace=nowarn ../here/${{ matrix.patch }}
           cat ../here/tests/first-writes.rs >> worker/kernel/tests/memory/freeze.rs
       - name: What Virtax builds with
         run: cd virtax && ./setup --release --without-go-modules

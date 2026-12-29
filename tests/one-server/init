@@ -1,0 +1,15 @@
+#!/bin/busybox sh
+# The first program of the one-server machine: brings each processor online as it comes, runs check.c, answers talk.c, and tells whoever asks on port 7001 which processors it has and what
+# the checker says. A word on port 7002 ends the checker.
+/bin/busybox --install -s /bin; export PATH=/bin HOME=/root
+mount -t proc p /proc; mount -t sysfs s /sys; mount -t devtmpfs d /dev 2>/dev/null; mkdir -p /dev/shm; mount -t tmpfs t /tmp; mount -t tmpfs m /dev/shm
+word() { for w in $(cat /proc/cmdline); do case $w in $1=*) echo "${w#*=}";; esac; done; }
+ip link set lo up; ip addr add 192.168.77.2/24 dev eth0; ip link set eth0 up
+(while :; do for c in /sys/devices/system/cpu/cpu[0-9]*/online; do read on < $c; [ "$on" = 0 ] && echo 1 > $c; done 2>/dev/null; usleep 5000; done) &
+/talk serve 7000 > /dev/null 2>&1 &
+/check "$(word seconds)" "$(word processes)" > /tmp/check.out 2>&1 & checks=$!
+printf '#!/bin/sh\ncat /sys/devices/system/cpu/online\ntail -n 1 /tmp/check.log\ngrep "CHECK over" /tmp/check.out || echo\ndmesg | grep -cE "Oops|general protection|BUG:|rcu:.*stall|hung_task|segfault"\n' > /tmp/say; chmod +x /tmp/say
+printf '#!/bin/sh\nkill -TERM %s\n' $checks > /tmp/enough; chmod +x /tmp/enough
+echo "one-server: up"
+(nc -l -p 7002 -e /tmp/enough) &
+while :; do nc -l -p 7001 -e /tmp/say 2>/dev/null; done

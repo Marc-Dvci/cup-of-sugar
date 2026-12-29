@@ -1,0 +1,28 @@
+one machine: 2 processors of its own, 2 to borrow; second 0: 146883 steps/s, 0 wrong
+50 lenders lost in 96 s; the machine runs on: second 91: 3924 steps/s, 0 wrong
+100 lenders lost in 184 s; the machine runs on: second 175: 4156 steps/s, 0 wrong
+150 lenders lost in 271 s; the machine runs on: second 259: 7174 steps/s, 0 wrong
+200 lenders lost in 360 s; the machine runs on: second 343: 3167 steps/s, 0 wrong
+250 lenders lost in 441 s; the machine runs on: second 421: 3555 steps/s, 0 wrong
+300 lenders lost in 538 s; the machine runs on: second 515: 3445 steps/s, 0 wrong
+350 lenders lost in 628 s; the machine runs on: second 600: 2872 steps/s, 0 wrong
+400 lenders lost in 714 s; the machine runs on: second 682: 34 steps/s, 0 wrong
+450 lenders lost in 796 s; the machine runs on: second 761: 5429 steps/s, 0 wrong
+500 lenders lost in 886 s; the machine runs on: second 847: 7620 steps/s, 0 wrong
+550 lenders lost in 973 s; the machine runs on: second 930: 7898 steps/s, 0 wrong
+600 lenders lost in 1061 s; the machine runs on: second 1012: 17263 steps/s, 0 wrong
+650 lenders lost in 1145 s; the machine runs on: second 1093: 581 steps/s, 0 wrong
+700 lenders lost in 1233 s; the machine runs on: second 1177: 1476 steps/s, 0 wrong
+750 lenders lost in 1322 s; the machine runs on: second 1262: 5626 steps/s, 0 wrong
+800 lenders lost in 1413 s; the machine runs on: second 1349: 738 steps/s, 0 wrong
+850 lenders lost in 1501 s; the machine runs on: second 1433: 5491 steps/s, 0 wrong
+900 lenders lost in 1583 s; the machine runs on: second 1511: 7106 steps/s, 0 wrong
+950 lenders lost in 1675 s; the machine runs on: second 1598: 0 steps/s, 0 wrong
+1000 lenders lost in 1756 s; the machine runs on: second 1676: 4093 steps/s, 0 wrong
+
+1000 of 1000 losses survived in 1756 s, by one machine that never started again
+  its own processors alone again after a kill:   half within 129 ms, all within 274
+  after a lender that fell silent:               half within 1125 ms, all within 1309   (home waits for a second of silence)
+  between the two meanwhile:                      1436568 settlements, 28962090 pages
+  inside:  CHECK over: all right: 26124348 steps, 1044973920 additions, 6534151 turns, 0 wrong, 0 died, clock back 0 ns at most 
+  outside: TALK over: 8 connections, 13856578 answers, 0 wrong, 0 broke, the longest answer took 3294533 us

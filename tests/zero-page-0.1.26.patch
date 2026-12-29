@@ -1,0 +1,37 @@
+diff --git a/worker/kernel/zig/Chain.zig b/worker/kernel/zig/Chain.zig
+index 357d5dcd3..8ab57b15a 100644
+--- a/worker/kernel/zig/Chain.zig
++++ b/worker/kernel/zig/Chain.zig
+@@ -20,7 +20,9 @@ pub fn below(chain: *const Chain, index: u64, depth: u32) Layer.Error!?*kernel.P
+     return null;
+ }
+ 
+-pub const Owned = struct { page: *kernel.Page, displaced: ?*kernel.Page };
++/// `zeros` says that the own layer held the page as zeros: the zero page may then be mapped where no read
++/// of a page below has marked it.
++pub const Owned = struct { page: *kernel.Page, displaced: ?*kernel.Page, zeros: bool = false };
+ 
+ /// The own layer's page at `index`, copied up from the layers below when it
+ /// has none: `copying.before()` is called just before the page below
+@@ -32,7 +34,7 @@ pub fn owned(chain: *const Chain, index: u64, copying: anytype) Layer.Error!Owne
+         const fresh = kernel.page.new() orelse return error.OutOfMemory;
+         const found = kernel.store.unzero(top_layer.store, index, fresh);
+         if (found != fresh) kernel.page.put(fresh);
+-        return .{ .page = found orelse return error.OutOfMemory, .displaced = page };
++        return .{ .page = found orelse return error.OutOfMemory, .displaced = page, .zeros = true };
+     }
+     const page = kernel.page.new() orelse return error.OutOfMemory;
+     const from = chain.below(index, chain.depth - 1) catch |failure| {
+diff --git a/worker/kernel/zig/fault.zig b/worker/kernel/zig/fault.zig
+index 0e7b0b6e7..d58917bc5 100644
+--- a/worker/kernel/zig/fault.zig
++++ b/worker/kernel/zig/fault.zig
+@@ -46,7 +46,7 @@ fn served(region: *Region, index: u64, fault: *kernel.VmFault, write: bool, curr
+     const stale = !copying.zapped and if (current) |mapped|
+         mapped != own.page
+     else if (own.displaced) |displaced|
+-        region.mayMapBelow(index) or (displaced == kernel.page.zero() and kernel.page.isMapped(displaced))
++        region.mayMapBelow(index) or (own.zeros and kernel.page.isMapped(displaced))
+     else
+         false;
+     if (own.displaced != null) region.clearMappedBelow(index);
