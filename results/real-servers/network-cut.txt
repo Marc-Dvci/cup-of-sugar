@@ -1,0 +1,20 @@
+borrow 2                               15 ms
+   processors 4, waits for: None: second 1: 7061 steps/s, 0 wrong, clock back 0 ns, 
+the lender's server is gone from the network
+   processors 2, waits for: None: second 2: 2047 steps/s, 0 wrong, clock back 0 ns, 
+pause                                  29 ms
+resume                               1028 ms
+one more processor                     13 ms
+one less                               14 ms
+pause                                  25 ms
+resume                                 25 ms
+one more processor                     14 ms
+one less                               14 ms
+pause                                  25 ms
+resume                                 25 ms
+one more processor                     14 ms
+one less                               14 ms
+   processors 2, waits for: None: second 3: 120417 steps/s, 0 wrong, clock back 0 ns, 
+borrows again by itself, seen 30 s later
+   processors 4, waits for: None: second 34: 87018 steps/s, 0 wrong, clock back 0 ns, 
+CHECK over: all right: 4102152 steps, 164086080 additions, 1025376 turns, 0 wrong, 0 died, clock back 0 ns at most 

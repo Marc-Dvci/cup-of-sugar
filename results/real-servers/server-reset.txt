@@ -1,0 +1,6 @@
+18:35:20 the lender's server is away since its reset; the checker begins on 8 processors: second 1: 315263 steps/s, 0 wrong, clock back 0 ns, 
+18:38:04 worker-2 is back: the machine borrows again by itself, 16 processors: second 164: 200998 steps/s, 0 wrong, clock back 0 ns, 
+the lender's server reset under the checker; 8 processors again 1269 ms later; before: second 169: 7467 steps/s, 0 wrong; now: second 171: 301034 steps/s, 0 wrong, clock back 0 ns, 
+20 s on: second 191: 305314 steps/s, 0 wrong, clock back 0 ns, 
+the machine never started again
+reset2 over

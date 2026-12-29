@@ -22,13 +22,13 @@ $ vx machine give-back mch_…
 Virtax can already move a whole machine to a bigger server, when there is one with room for all of it. Cup of Sugar is for the other days: your server is full, the job is running, and the
 free processors are next door. In the code, a machine that sits on two servers *straddles* them, which is where that word in the names of files comes from.
 
-Here are sixteen processes on eight processors of its own and eight borrowed, on two servers of eight cores each. *Guarded* is how a machine borrows unless told otherwise: it outlives its lender.
+Here are sixteen processes on eight processors of its own and eight borrowed, on two real servers of 24 cores each. *Guarded* is how a machine borrows unless told otherwise: it outlives its lender.
 `--unguarded` gives that up for speed.
 
-![Times faster than on eight processors of its own. Hashing: 1.48 unguarded, 1.45 guarded, 1.28 for sixteen processors on one server. xz: 1.44, 0.45, 1.56. gzip: 1.28, 1.15, 1.73. Encoding video: 1.22, 0.52, 1.38. Compiling: 0.84, 0.80, 1.25.](docs/results.png)
+![Times faster than on eight processors of its own. Hashing: 1.50 unguarded, 1.49 guarded, 1.99 for sixteen processors on one server. xz: 1.63, 0.42, 1.96. gzip: 1.44, 1.34, 2.00. Encoding video: 1.58, 0.83, 1.89. Compiling: 0.87, 0.83, 1.44.](docs/results.png)
 
-Work that keeps to its own memory gains. `xz` comes close to what sixteen processors on one server give, and hashing passes it, because two servers have twice the cores. Processes that share all they
-do, like a database's, are better off at home, as [the whole table](#speed) shows.
+Work that keeps to its own memory gains: unguarded, eight borrowed processors make it about one and a half times as fast, where sixteen on one server, if one had them free, would make it twice as fast.
+Processes that share all they do, like a database's, are better off at home, as [the whole table](#speed) shows.
 
 ## The hard part
 
@@ -80,20 +80,21 @@ it makes the changes: a page that would come out any other way ends the loan, an
 `xz`, the network carries about a tenth of what whole pages would cost.
 
 One program on each of the sixteen processors, doing nothing but watching the clock, shows what a loss costs. When the lending VMM is killed, its connections close and home hears of it
-at once: the borrowed processors' programs run again 10 to 18 ms later. When worker-2 itself is reset, its kernel stops without a word, so home waits for a second of silence before it takes worker-2 for lost. The
-borrowed programs then go on from the last settlement, 90 ms before the reset in this run:
+at once: the borrowed processors' programs run again 10 to 27 ms later. When worker-2 itself is reset, its kernel stops without a word, so home waits for a second of silence before it takes worker-2 for lost. The
+borrowed programs then go on from the last settlement, 205 ms before the reset in this run:
 
-![What the sixteen programs noticed. When worker-2 is reset, all of them stop. 1009 ms after the reset all sixteen run again, on worker-1.](docs/loss.png)
+![What the sixteen programs noticed. When worker-2 is reset, all of them stop. 1005 ms after the reset all sixteen run again, on worker-1.](docs/loss.png)
 
-What the guard costs depends on how much a program rewrites. Each settlement has KVM's log of written pages begin anew, and with it the borrowed processors' second-level address translation, which a
-program that writes all over its memory then fills again, page by page. Hashing and `gzip` keep their gain; `xz` and video encoding take longer than at home. `--unguarded` turns the guard off for work that writes all over its memory and can be started again.
+What the guard costs depends on how much a program rewrites, because a settlement goes through every page that changed since the last. Hashing and `gzip` keep their gain. Sixteen `xz` rewrite so much that
+the machine settles 14 times a second, and the borrowed processors stand still for 13 ms each time ([the trace](results/real-servers/settlements-xz.txt)) while home waits for the pages it asked for. So `xz` and video
+encoding take longer than at home. `--unguarded` turns the guard off for work that writes all over its memory and can be started again.
 
 ### A kernel that knows
 
 Unmodified Linux runs on this, slowly: every tick writes a page all processors read, and the scheduler looks at every run queue. The guest kernel's patch (751 lines, active only on
 a machine that may borrow) puts what both servers write on pages of its own, lets each server's idle processors look after their own side, and moves a program across when it has run for two
 seconds, has spent a quarter of its time waiting for a processor, and would find one on the other side. All its threads go together, since they share its memory. A compiler's processes are over long
-before that, so they stay at home, and a build takes a fifth longer than on a machine that borrows nothing, or a quarter when guarded.
+before that, so they stay at home, and a build takes 15% longer than on a machine that borrows nothing, or 21% when guarded.
 
 ## Two things found on the way
 
@@ -104,7 +105,7 @@ interrupts each, to unmap nothing. Virtax 0.1.24 ended this for the pages of a p
 [`fault.zig`](https://github.com/boxd-sh/virtax/blob/8e08ce98fc357c2dd5872b840cc93d31c9cedfe9/worker/kernel/zig/fault.zig#L42-L52), where 4,096 first writes make 4,096 unmaps on 29 December
 ([`first-writes.rs`](tests/first-writes.rs), in this repository's checks). With my patch, one bit for each page says whether anything was ever mapped *there*, and they make none.
 I have reported it ([#3019](https://github.com/boxd-sh/virtax/issues/3019)). It has nothing to do with borrowing and stands alone, 27 lines against Virtax's module ([`0001`](patches/0001-The-first-write-to-a-page-interrupts-no-processor-th.patch)).
-Eight programs that fill 5 GB of new memory on a machine that has just started ([`fresh.c`](tests/fresh.c)) take 6.7 s with the module of 0.1.23 and 2.8 s with this patch, and the host's processors
+Eight programs that fill 5 GB of new memory on a machine that has just started ([`fresh.c`](tests/fresh.c)) take 6.7 s on the virtual servers below with the module of 0.1.23 and 2.8 s with this patch, and the host's processors
 interrupt each other 4,300 times instead of 5.6 million (medians of three runs each, 8 processors). On the official 0.1.26 the same takes 7.4 s, and 2.6 s with three of its lines changed
 ([`zero-page-0.1.26.patch`](tests/zero-page-0.1.26.patch)).
 
@@ -130,36 +131,43 @@ Everything else a machine can do still works while it straddles: `capture`, `res
 
 ## Tested
 
-On two rented servers (AWS c8i.4xlarge, 16 threads each, in one placement group), on the release built from these patches as described below; the comparison of memories and Virtax's own tests ran on builds of the same source made for tests. The logs are in [`results`](results).
-Both servers are virtual machines themselves, so KVM is nested in every figure on this page, and each exit and each flush costs more than on hardware of one's own.
+On two pairs of rented servers, each pair in one placement group. The real ones are AWS m5zn.metal: 24 cores, 48 threads and a 100 Gb network card each, with nothing under KVM. The virtual ones are c8i.4xlarge, 16 threads each, virtual
+machines themselves, so KVM is nested there and each exit and each flush costs more; the film was shot on those. Both pairs ran the release built from these patches as described below; the comparison of memories and Virtax's own
+tests ran on builds of the same source made for tests. The logs are in [`results`](results), those of the real servers in [`results/real-servers`](results/real-servers).
 
-| What | Result |
+| On two servers | Real | Virtual |
+|---|---|---|
+| Everything Virtax does to a running machine, done to one that straddles ([`whole.sh`](tests/whole.sh)): capture, resize, plug, pause, hibernate, the lender killed, moved onto its lender | 8,099,256 checked steps, 0 wrong | 9,737,513 checked steps, 0 wrong |
+| Eight TCP connections held open through 20 borrows, the lender killed in some of them ([`talk.sh`](tests/talk.sh)) | 6 killed: 3,437,574 checked answers, 0 wrong, no connection broken | 9 killed: 1,752,289 checked answers, 0 wrong, no connection broken |
+| Eight stays of 75 s under sixteen video encoders or sixteen `xz`, the lender compiling beside them, with a module that compares the memory of both servers as each stay ends ([`compare-memory.patch`](tests/compare-memory.patch)) | 0 pages differ, of 414,539 to 894,086 the lender held as each stay ended | 0 pages differ |
+| Twenty borrows under sixteen video encoders and the checker, the lender killed in some of them ([`often.sh`](tests/often.sh)) | 7 killed: 0 wrong, the machine never restarted | 8 killed: 0 wrong, the machine never restarted |
+| The lending server reset in the middle of the work (`sysrq b`), the checker running on eight processors of its own and eight borrowed ([`reset.sh`](tests/reset.sh)) | twice, once under the checker: 0 wrong; eight processors again after 1.3 s; borrows again by itself once the server is back | three times: 0 wrong; eight processors again after 1.2 to 1.4 s; borrows again by itself once the server is back |
+
+| On one server, or none | Result |
 |---|---|
 | Every state a page can reach, and thirteen broken rules ([`broken-rules.sh`](tests/broken-rules.sh), in this repository's checks too) | 32,266 states hold, 13 of 13 caught |
-| Everything Virtax does to a running machine, done to one that straddles ([`whole.sh`](tests/whole.sh)): capture, resize, plug, pause, hibernate, the lender killed, moved onto its lender | 9,737,513 checked steps, 0 wrong |
-| Eight TCP connections held open through 20 borrows, the lender killed in 9 of them ([`talk.sh`](tests/talk.sh)) | 1,752,289 checked answers, 0 wrong, no connection broken |
 | One machine on [one server](#on-one-server-in-about-a-minute), its lender lost 1,000 times: 900 times killed, 100 times frozen ([`one-server.sh`](tests/one-server.sh), [its log](results/one-server-1000.txt)) | 26,124,348 checked steps inside and 13,856,578 checked answers over eight TCP connections, 0 wrong, none broken, never started again; on its own processors again within 0.3 s of a kill and 1.3 s of a silence |
 | The same on GitHub's servers, in [a public run](https://github.com/Marc-Dvci/cup-of-sugar/actions/runs/52519408097): ten machines, each losing its lender 100 times | 23,142,605 checked steps and 7,386,396 checked answers, 0 wrong, no connection broken, none started again |
-| Eight stays of 75 s under sixteen video encoders or sixteen `xz`, the lender compiling beside them, with a module that compares the memory of both servers as each stay ends ([`compare-memory.patch`](tests/compare-memory.patch)) | 0 pages differ |
-| Twenty borrows under sixteen video encoders and the checker, 12 given back and the lender killed in 8 ([`often.sh`](tests/often.sh)) | 0 wrong, the machine never restarted |
-| The lending server reset three times in the middle of the work (`sysrq b`), the checker running on eight processors of its own and eight borrowed ([`reset.sh`](tests/reset.sh)) | 0 wrong; eight processors again after 1.2 to 1.4 s; borrows again by itself once the server is back |
-| Virtax's own tests, with the patches | 5,725 of 5,728 in the workspace and 121 of 129 in the host module pass, 20 of them for straddling. Seven of the module's other eight fail on Virtax's own module on these servers too |
+| Virtax's own tests, with the patches, on the virtual servers | 5,725 of 5,728 in the workspace and 121 of 129 in the host module pass, 20 of them for straddling. Seven of the module's other eight fail on Virtax's own module on these servers too |
 
-[`check.c`](tests/check.c) is what "checked" means in the second row: processes that share memory, locks, pipes and files, hop from processor to processor, and check everything they read.
+[`check.c`](tests/check.c) is what "checked" means in the first row: processes that share memory, locks, pipes and files, hop from processor to processor, and check everything they read.
 
 ### Speed
 
-Medians of three rounds; guarded video ran once, and unguarded video took between 51.3 and 72.1 s. In brackets, how many times faster than on its own eight processors. [`jobs.sh`](tests/jobs.sh) has the jobs, Debian 13's own programs, in a machine of 16 GB.
+On the real servers: medians of three rounds. Guarded video took between 74 and 127 s. Guarded `xz` is the median of five; in two more runs `vx` gave up waiting for the machine's answer. In brackets, how many times faster than on its own eight processors.
+[`jobs.sh`](tests/jobs.sh) has the jobs, Debian 13's own programs, in a machine of 16 GB.
 
 | Job | 8 of its own | 8 + 8, unguarded | 8 + 8, guarded | 16 on one server |
 |---|---:|---:|---:|---:|
-| sha256, GB/s | 14.6 | 21.6 (1.48×) | 21.2 (1.45×) | 18.7 (1.28×) |
-| xz, 16 files of 48 MB, s | 40.6 | 28.2 (1.44×) | 89.5 (0.45×) | 26.0 (1.56×) |
-| gzip, 16 files of 48 MB, s | 11.6 | 9.0 (1.28×) | 10.0 (1.15×) | 6.7 (1.73×) |
-| H.264, 16 encoders, s | 65.8 | 54.0 (1.22×) | 127.3 (0.52×) | 47.7 (1.38×) |
-| Redis from source, make, s | 9.7 | 11.6 (0.84×) | 12.2 (0.80×) | 7.8 (1.25×) |
-| PostgreSQL, pgbench -S, thousand transactions/s | 396.4 | 144.7 (0.37×) | 158.2 (0.40×) | 513.4 (1.30×) |
-| threads on one lock, s | 1.3 | 2.2 (0.60×) | 2.3 (0.58×) | 3.1 (0.43×) |
+| sha256, GB/s | 4.6 | 6.9 (1.50×) | 6.9 (1.49×) | 9.2 (1.99×) |
+| xz, 16 files of 48 MB, s | 37.6 | 23.1 (1.63×) | 88.8 (0.42×) | 19.2 (1.96×) |
+| gzip, 16 files of 48 MB, s | 13.6 | 9.4 (1.44×) | 10.1 (1.34×) | 6.8 (2.00×) |
+| H.264, 16 encoders, s | 80.0 | 50.5 (1.58×) | 96.2 (0.83×) | 42.3 (1.89×) |
+| Redis from source, make, s | 9.8 | 11.2 (0.87×) | 11.8 (0.83×) | 6.8 (1.44×) |
+| PostgreSQL, pgbench -S, thousand transactions/s | 214.9 | 124.9 (0.58×) | 129.4 (0.60×) | 419.0 (1.95×) |
+| threads on one lock, s | 2.3 | 1.9 (1.21×) | 1.9 (1.21×) | 1.9 (1.19×) |
+
+On the virtual servers the same jobs gain less: unguarded, 1.48 times for sha256, 1.44 for `xz`, 1.28 for `gzip` and 1.22 for H.264 ([the log](results/timings.txt)).
 
 ## Run it
 
@@ -222,7 +230,7 @@ lender's host) repeat the checks above on your own two workers, and `tests/jobs.
 
 ### What it needs
 
-- Both servers are x86-64 with KVM. Mine were two of the same type.
+- Both servers are x86-64 with KVM. Mine were two of the same type, both times.
 - The machine is made with room to borrow (`--borrows`), since it then boots the second guest kernel. It borrows from one other worker at a time.
 - The two servers share a private network. A secret made for each loan opens the connections between them; the pages themselves travel as they are, not encrypted.
 - Borrowing pays for work that keeps to its own memory. [The table](#speed) has what does not: a database, a lock that all threads fight over.

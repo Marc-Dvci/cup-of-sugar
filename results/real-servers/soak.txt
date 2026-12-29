@@ -1,0 +1,32 @@
+video
+stay 1 of 75 s, load of the lender 36.55: 0: 850189 pages the lender holds, 0 differ
+stay 2 of 75 s, load of the lender 39.82: 0: 848944 pages the lender holds, 0 differ
+stay 3 of 75 s, load of the lender 41.08: 0: 874205 pages the lender holds, 0 differ
+stay 4 of 75 s, load of the lender 40.61: 0: 894086 pages the lender holds, 0 differ
+10.77.0.11: [ 3748.211909] DEBUG crossings without bytes: 3615537 the same, 0 not
+0
+10.77.0.12: [ 3749.880604] DEBUG crossings without bytes: 5930852 the same, 0 not
+0
+4 stays, 0 with a difference
+xz
+error: the machine's worker, or init in the machine, does not answer
+  machine: mch_d96bd1493c638df2ba27
+stay 1 of 75 s, load of the lender 41.18: 0: 414539 pages the lender holds, 0 differ
+error: the machine's worker, or init in the machine, does not answer
+  machine: mch_d96bd1493c638df2ba27
+stay 2:  processors at its end
+stay 2 of 75 s, load of the lender 40.55: 0: 437909 pages the lender holds, 0 differ
+error: the machine's worker, or init in the machine, does not answer
+  machine: mch_d96bd1493c638df2ba27
+stay 3:  processors at its end
+stay 3 of 75 s, load of the lender 40.20: 0: 428380 pages the lender holds, 0 differ
+error: the machine's worker, or init in the machine, does not answer
+  machine: mch_d96bd1493c638df2ba27
+stay 4:  processors at its end
+stay 4 of 75 s, load of the lender 34.59: 0: 434705 pages the lender holds, 0 differ
+10.77.0.11: [ 4131.405268] DEBUG crossings without bytes: 4724419 the same, 0 not
+0
+10.77.0.12: [ 4132.682110] DEBUG crossings without bytes: 7918416 the same, 0 not
+0
+4 stays, 0 with a difference
+soaks over

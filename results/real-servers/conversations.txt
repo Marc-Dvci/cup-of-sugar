@@ -1,0 +1,2 @@
+20 rounds with 10.128.0.2, the lender killed in 6 of them, 0 not as they should be
+TALK over: 8 connections, 3437574 answers, 0 wrong, 0 broke, the longest answer took 42148 us
