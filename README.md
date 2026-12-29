@@ -6,6 +6,8 @@
 them back. The machine's programs are unchanged and keep running, and when the lending server is reset in the middle of the work, the machine carries on with its own processors, its memory,
 its files and its clock intact.
 
+[One command shows it on a single server](#on-one-server-in-about-a-minute). In [a public run](https://github.com/Marc-Dvci/cup-of-sugar/actions/runs/52519408097) of that command, ten machines lost their lender 100 times each. All ten went on, 1,000 times out of 1,000.
+
 [![The film, 2 min 53 s: sixteen files through xz take 39.5 s on eight processors of its own, 26.3 s with eight borrowed ones, unguarded.](docs/film.png)](https://github.com/Marc-Dvci/cup-of-sugar/releases/download/v1.0.1/cup-of-sugar.mp4)
 
 ```text
@@ -101,7 +103,7 @@ interrupts each, to unmap nothing. Virtax 0.1.24 ended this for the pages of a p
 [#2449](https://github.com/boxd-sh/virtax/pull/2449)); the zero page still goes the old way in
 [`fault.zig`](https://github.com/boxd-sh/virtax/blob/8e08ce98fc357c2dd5872b840cc93d31c9cedfe9/worker/kernel/zig/fault.zig#L42-L52), where 4,096 first writes make 4,096 unmaps on 29 December
 ([`first-writes.rs`](tests/first-writes.rs), in this repository's checks). With my patch, one bit for each page says whether anything was ever mapped *there*, and they make none.
-It has nothing to do with borrowing and stands alone, 27 lines against Virtax's module ([`0001`](patches/0001-The-first-write-to-a-page-interrupts-no-processor-th.patch)).
+I have reported it ([#3019](https://github.com/boxd-sh/virtax/issues/3019)). It has nothing to do with borrowing and stands alone, 27 lines against Virtax's module ([`0001`](patches/0001-The-first-write-to-a-page-interrupts-no-processor-th.patch)).
 Eight programs that fill 5 GB of new memory on a machine that has just started ([`fresh.c`](tests/fresh.c)) take 6.7 s with the module of 0.1.23 and 2.8 s with this patch, and the host's processors
 interrupt each other 4,300 times instead of 5.6 million (medians of three runs each, 8 processors). On the official 0.1.26 the same takes 7.4 s, and 2.6 s with three of its lines changed
 ([`zero-page-0.1.26.patch`](tests/zero-page-0.1.26.patch)).
@@ -137,6 +139,7 @@ Both servers are virtual machines themselves, so KVM is nested in every figure o
 | Everything Virtax does to a running machine, done to one that straddles ([`whole.sh`](tests/whole.sh)): capture, resize, plug, pause, hibernate, the lender killed, moved onto its lender | 9,737,513 checked steps, 0 wrong |
 | Eight TCP connections held open through 20 borrows, the lender killed in 9 of them ([`talk.sh`](tests/talk.sh)) | 1,752,289 checked answers, 0 wrong, no connection broken |
 | One machine on [one server](#on-one-server-in-about-a-minute), its lender lost 1,000 times: 900 times killed, 100 times frozen ([`one-server.sh`](tests/one-server.sh), [its log](results/one-server-1000.txt)) | 26,124,348 checked steps inside and 13,856,578 checked answers over eight TCP connections, 0 wrong, none broken, never started again; on its own processors again within 0.3 s of a kill and 1.3 s of a silence |
+| The same on GitHub's servers, in [a public run](https://github.com/Marc-Dvci/cup-of-sugar/actions/runs/52519408097): ten machines, each losing its lender 100 times | 23,142,605 checked steps and 7,386,396 checked answers, 0 wrong, no connection broken, none started again |
 | Eight stays of 75 s under sixteen video encoders or sixteen `xz`, the lender compiling beside them, with a module that compares the memory of both servers as each stay ends ([`compare-memory.patch`](tests/compare-memory.patch)) | 0 pages differ |
 | Twenty borrows under sixteen video encoders and the checker, 12 given back and the lender killed in 8 ([`often.sh`](tests/often.sh)) | 0 wrong, the machine never restarted |
 | The lending server reset three times in the middle of the work (`sysrq b`), the checker running on eight processors of its own and eight borrowed ([`reset.sh`](tests/reset.sh)) | 0 wrong; eight processors again after 1.2 to 1.4 s; borrows again by itself once the server is back |
@@ -185,7 +188,7 @@ one machine: 2 processors of its own, 2 to borrow; second 0: 148897 steps/s, 0 w
   outside: TALK over: 8 connections, 713618 answers, 0 wrong, 0 broke, the longest answer took 948094 us
 ```
 
-`UNGUARDED=1` before it shows what the guard is for: the machine ends with its first lender.
+`UNGUARDED=1` before it shows what the guard is for: the machine ends with its first lender. [The public run](https://github.com/Marc-Dvci/cup-of-sugar/actions/runs/52519408097) does both on GitHub's servers.
 
 ### On two servers
 
