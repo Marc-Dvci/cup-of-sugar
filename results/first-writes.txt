@@ -1,0 +1,7 @@
+base round 1: fresh 6646 ms, 40.57 us a page, 5585615 interrupts between processors; again: fresh 260 ms, 1.59 us a page
+fw round 1: fresh 2762 ms, 16.86 us a page, 5815 interrupts between processors; again: fresh 267 ms, 1.63 us a page
+base round 2: fresh 6665 ms, 40.68 us a page, 5606454 interrupts between processors; again: fresh 256 ms, 1.56 us a page
+fw round 2: fresh 2762 ms, 16.86 us a page, 4271 interrupts between processors; again: fresh 259 ms, 1.58 us a page
+base round 3: fresh 6680 ms, 40.77 us a page, 5728301 interrupts between processors; again: fresh 269 ms, 1.64 us a page
+fw round 3: fresh 2790 ms, 17.03 us a page, 4192 interrupts between processors; again: fresh 449 ms, 2.74 us a page
+over

@@ -1,0 +1,25 @@
+#!/bin/bash
+# pool up|down: serves a sparse file of this server's as the cluster's shared NVMe pool, over TCP. Run as root on worker-1.
+set -eu
+file=/var/lib/straddle-pool.img size=${SIZE:-200G} address=${ADDRESS:-10.77.0.1} nguid=6f1d0c2e-5a53-4c1b-9d0e-57ad00d1e001
+config=/sys/kernel/config/nvmet subsystem=nqn.2026-12.dev.straddle:pool
+case "$1" in
+up)
+  modprobe -a loop nvmet nvmet-tcp; mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+  [ -d $config/subsystems/$subsystem ] && exit 0
+  [ -f $file ] || truncate -s $size $file
+  device=$(losetup -j $file | cut -d: -f1); [ -n "$device" ] || device=$(losetup --find --show --direct-io=on $file)
+  mkdir -p $config/subsystems/$subsystem/namespaces/1 $config/ports/1
+  echo 1 > $config/subsystems/$subsystem/attr_allow_any_host
+  echo -n $device > $config/subsystems/$subsystem/namespaces/1/device_path
+  echo $nguid > $config/subsystems/$subsystem/namespaces/1/device_nguid
+  echo 1 > $config/subsystems/$subsystem/namespaces/1/enable
+  echo tcp > $config/ports/1/addr_trtype; echo ipv4 > $config/ports/1/addr_adrfam
+  echo $address > $config/ports/1/addr_traddr; echo 4420 > $config/ports/1/addr_trsvcid
+  ln -s $config/subsystems/$subsystem $config/ports/1/subsystems/$subsystem ;;
+down)
+  rm -f $config/ports/1/subsystems/$subsystem; rmdir $config/ports/1 2>/dev/null || true
+  echo 0 > $config/subsystems/$subsystem/namespaces/1/enable 2>/dev/null || true
+  rmdir $config/subsystems/$subsystem/namespaces/1 $config/subsystems/$subsystem 2>/dev/null || true
+  losetup -j $file | cut -d: -f1 | xargs -r losetup -d; rm -f $file ;;
+esac

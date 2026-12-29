@@ -1,0 +1,1671 @@
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -846,6 +846,24 @@
+ 	  underlying device model, the host provides the guest with
+ 	  timing infrastructure such as time of day, and system time
+ 
++config X86_WALK_ALIAS
++	bool "A second address of the page tables, for the processor's walker"
++	depends on X86_64 && KVM_GUEST
++	select DYNAMIC_PHYSICAL_MASK
++	help
++	  The hypervisor may show the guest's memory twice: at its addresses, and
++	  again with one high address bit set. With virtax.walk=<bit> on the
++	  command line, CR3 and every entry that leads to a page table name the
++	  table by the second address, and entries that lead to a page of data do
++	  not. The kernel still reads and writes its tables by their first
++	  address, so that the hypervisor can tell what it does to a table from
++	  what the processor's walker does, which only marks entries accessed or
++	  dirty.
++
++	  A machine that runs on two servers at once needs it: with nested
++	  paging, AMD's processors take every walk of the guest's tables for a
++	  write, so that two servers could never both have a table to walk.
++
+ config ARCH_CPUIDLE_HALTPOLL
+ 	def_bool n
+ 	prompt "Disable host haltpoll when loading haltpoll driver"
+--- a/arch/x86/Kconfig.cpu
++++ b/arch/x86/Kconfig.cpu
+@@ -296,7 +296,7 @@
+ # Define implied options from the CPU selection here
+ config X86_INTERNODE_CACHE_SHIFT
+ 	int
+-	default "12" if X86_VSMP
++	default "12" if X86_VSMP || X86_WALK_ALIAS
+ 	default X86_L1_CACHE_SHIFT
+ 
+ config X86_L1_CACHE_SHIFT
+--- a/arch/x86/boot/compressed/misc.h
++++ b/arch/x86/boot/compressed/misc.h
+@@ -13,6 +13,8 @@
+ #undef CONFIG_PARAVIRT_SPINLOCKS
+ #undef CONFIG_KASAN
+ #undef CONFIG_KASAN_GENERIC
++/* The tables the kernel starts on have one address: walk_alias.c. */
++#undef CONFIG_X86_WALK_ALIAS
+ 
+ #define __NO_FORTIFY
+ 
+--- a/arch/x86/include/asm/pgtable.h
++++ b/arch/x86/include/asm/pgtable.h
+@@ -152,9 +152,24 @@
+  * The following only work if pte_present() is true.
+  * Undefined behaviour if not..
+  */
++/*
++ * The processor's walker marks an entry when a page is written by it. A machine
++ * that runs on two servers has the page and the mark come home apart, and may
++ * lose the mark with the server it was made on, though not the page: so there a
++ * page that may be written is taken for one that was.
++ */
++static inline pteval_t written_perhaps(pteval_t flags)
++{
++#ifdef CONFIG_X86_WALK_ALIAS
++	if (walk_alias && (flags & _PAGE_RW))
++		return _PAGE_DIRTY;
++#endif
++	return 0;
++}
++
+ static inline bool pte_dirty(pte_t pte)
+ {
+-	return pte_flags(pte) & _PAGE_DIRTY_BITS;
++	return (pte_flags(pte) & _PAGE_DIRTY_BITS) | written_perhaps(pte_flags(pte));
+ }
+ 
+ static inline bool pte_shstk(pte_t pte)
+@@ -176,7 +191,7 @@
+ #define pmd_dirty pmd_dirty
+ static inline bool pmd_dirty(pmd_t pmd)
+ {
+-	return pmd_flags(pmd) & _PAGE_DIRTY_BITS;
++	return (pmd_flags(pmd) & _PAGE_DIRTY_BITS) | written_perhaps(pmd_flags(pmd));
+ }
+ 
+ static inline bool pmd_shstk(pmd_t pmd)
+@@ -194,7 +209,7 @@
+ 
+ static inline bool pud_dirty(pud_t pud)
+ {
+-	return pud_flags(pud) & _PAGE_DIRTY_BITS;
++	return (pud_flags(pud) & _PAGE_DIRTY_BITS) | written_perhaps(pud_flags(pud));
+ }
+ 
+ static inline int pud_young(pud_t pud)
+@@ -407,6 +422,7 @@
+ 
+ static inline pte_t pte_wrprotect(pte_t pte)
+ {
++	pte = pte_set_flags(pte, written_perhaps(pte_flags(pte)));
+ 	pte = pte_clear_flags(pte, _PAGE_RW);
+ 
+ 	/*
+@@ -522,6 +538,7 @@
+ 
+ static inline pmd_t pmd_wrprotect(pmd_t pmd)
+ {
++	pmd = pmd_set_flags(pmd, written_perhaps(pmd_flags(pmd)));
+ 	pmd = pmd_clear_flags(pmd, _PAGE_RW);
+ 
+ 	/*
+@@ -621,6 +638,7 @@
+ 
+ static inline pud_t pud_wrprotect(pud_t pud)
+ {
++	pud = pud_set_flags(pud, written_perhaps(pud_flags(pud)));
+ 	pud = pud_clear_flags(pud, _PAGE_RW);
+ 
+ 	/*
+@@ -784,6 +802,7 @@
+ 	 * Chop off the NX bit (if present), and add the NX portion of
+ 	 * the newprot (if present):
+ 	 */
++	val |= written_perhaps(val);
+ 	val &= _PAGE_CHG_MASK;
+ 	val |= check_pgprot(newprot) & ~_PAGE_CHG_MASK;
+ 	val = flip_protnone_guard(oldval, val, PTE_PFN_MASK);
+@@ -813,6 +832,7 @@
+ 	pmdval_t val = pmd_val(pmd), oldval = val;
+ 	pmd_t pmd_result;
+ 
++	val |= written_perhaps(val);
+ 	val &= _HPAGE_CHG_MASK;
+ 	val |= check_pgprot(newprot) & ~_HPAGE_CHG_MASK;
+ 	val = flip_protnone_guard(oldval, val, PHYSICAL_PMD_PAGE_MASK);
+@@ -836,6 +856,7 @@
+ 	pudval_t val = pud_val(pud), oldval = val;
+ 	pud_t pud_result;
+ 
++	val |= written_perhaps(val);
+ 	val &= _HPAGE_CHG_MASK;
+ 	val |= check_pgprot(newprot) & ~_HPAGE_CHG_MASK;
+ 	val = flip_protnone_guard(oldval, val, PHYSICAL_PUD_PAGE_MASK);
+--- a/arch/x86/include/asm/pgtable_types.h
++++ b/arch/x86/include/asm/pgtable_types.h
+@@ -179,6 +179,19 @@
+ #define _PAGE_CC		(_AT(pteval_t, cc_get_mask()))
+ #define _PAGE_ENC		(_AT(pteval_t, sme_me_mask))
+ 
++/* The bit that makes an address of a page table the walker's: walk_alias.c. */
++#if defined(CONFIG_X86_WALK_ALIAS) && !defined(__ASSEMBLER__)
++extern unsigned long walk_alias;
++void walk_alias_init(void);
++bool walk_alias_wanted(void);
++#define _PAGE_WALK		(_AT(pteval_t, walk_alias))
++#else
++#define _PAGE_WALK		(_AT(pteval_t, 0))
++#ifndef __ASSEMBLER__
++static inline void walk_alias_init(void) { }
++#endif
++#endif
++
+ #define _PAGE_CACHE_MASK	(_PAGE_PWT | _PAGE_PCD | _PAGE_PAT)
+ #define _PAGE_LARGE_CACHE_MASK	(_PAGE_PWT | _PAGE_PCD | _PAGE_PAT_LARGE)
+ 
+@@ -216,9 +229,9 @@
+  * writable. This includes shadow stack memory (Write=0, Dirty=1)
+  */
+ #define _KERNPG_TABLE_NOENC	 (__PP|__RW|   0|___A|   0|___D|   0|   0)
+-#define _KERNPG_TABLE		 (__PP|__RW|   0|___A|   0|___D|   0|   0| _ENC)
++#define _KERNPG_TABLE		 (__PP|__RW|   0|___A|   0|___D|   0|   0| _ENC | _PAGE_WALK)
+ #define _PAGE_TABLE_NOENC	 (__PP|__RW|_USR|___A|   0|___D|   0|   0)
+-#define _PAGE_TABLE		 (__PP|__RW|_USR|___A|   0|___D|   0|   0| _ENC)
++#define _PAGE_TABLE		 (__PP|__RW|_USR|___A|   0|___D|   0|   0| _ENC | _PAGE_WALK)
+ 
+ #define __PAGE_KERNEL_RO	 (__PP|   0|   0|___A|__NX|   0|   0|___G)
+ #define __PAGE_KERNEL_ROX	 (__PP|   0|   0|___A|   0|   0|   0|___G)
+--- a/arch/x86/include/asm/processor.h
++++ b/arch/x86/include/asm/processor.h
+@@ -248,7 +248,7 @@
+ 
+ static inline void load_cr3(pgd_t *pgdir)
+ {
+-	write_cr3(__sme_pa(pgdir));
++	write_cr3(__sme_pa(pgdir) | _PAGE_WALK);
+ }
+ 
+ /*
+--- a/arch/x86/kernel/setup.c
++++ b/arch/x86/kernel/setup.c
+@@ -1210,6 +1210,7 @@
+ 		early_xdbc_register_console();
+ 
+ 	x86_init.paging.pagetable_init();
++	walk_alias_init();
+ 
+ 	kasan_init();
+ 
+--- a/arch/x86/kernel/smpboot.c
++++ b/arch/x86/kernel/smpboot.c
+@@ -329,6 +329,10 @@
+ {
+ 	int cpu1 = c->cpu_index, cpu2 = o->cpu_index;
+ 
++	/* One of the two is on another server, whatever CPUID says of both. */
++	if (_PAGE_WALK && !topology_same_node(c, o))
++		return false;
++
+ 	return !WARN_ONCE(!topology_same_node(c, o),
+ 		"sched: CPU #%d's %s-sibling CPU #%d is not on the same node! "
+ 		"[node: %d != %d]. Ignoring dependency.\n",
+--- a/arch/x86/kernel/vmlinux.lds.S
++++ b/arch/x86/kernel/vmlinux.lds.S
+@@ -186,6 +186,10 @@
+ 
+ 		PAGE_ALIGNED_DATA(PAGE_SIZE)
+ 
++		/* What every tick writes: include/linux/jiffies.h. */
++		*(.data..tick)
++		. = ALIGN(PAGE_SIZE);
++
+ 		CACHE_HOT_DATA(L1_CACHE_BYTES)
+ 
+ 		CACHELINE_ALIGNED_DATA(L1_CACHE_BYTES)
+--- a/arch/x86/mm/Makefile
++++ b/arch/x86/mm/Makefile
+@@ -54,6 +54,7 @@
+ obj-$(CONFIG_X86_INTEL_MEMORY_PROTECTION_KEYS)	+= pkeys.o
+ obj-$(CONFIG_RANDOMIZE_MEMORY)			+= kaslr.o
+ obj-$(CONFIG_MITIGATION_PAGE_TABLE_ISOLATION)	+= pti.o
++obj-$(CONFIG_X86_WALK_ALIAS)			+= walk_alias.o
+ 
+ obj-$(CONFIG_X86_MEM_ENCRYPT)	+= mem_encrypt.o
+ obj-$(CONFIG_AMD_MEM_ENCRYPT)	+= mem_encrypt_amd.o
+--- a/arch/x86/mm/numa.c
++++ b/arch/x86/mm/numa.c
+@@ -295,6 +295,15 @@
+ 	for_each_possible_cpu(cpu) {
+ 		int node = numa_cpu_node(cpu);
+ 
++#ifdef CONFIG_X86_WALK_ALIAS
++		/*
++		 * A processor that is not there yet, and will be another server's, has its
++		 * number for its APIC ID. What it has of its own is made soon after this,
++		 * and is to be near it.
++		 */
++		if (node == NUMA_NO_NODE && walk_alias_wanted() && cpu_to_apicid[cpu] == BAD_APICID)
++			node = __apicid_to_node[cpu];
++#endif
+ 		if (node == NUMA_NO_NODE)
+ 			continue;
+ 
+--- a/arch/x86/mm/tlb.c
++++ b/arch/x86/mm/tlb.c
+@@ -159,7 +159,7 @@
+ 
+ static inline unsigned long build_cr3(pgd_t *pgd, u16 asid, unsigned long lam)
+ {
+-	unsigned long cr3 = __sme_pa(pgd) | lam;
++	unsigned long cr3 = __sme_pa(pgd) | lam | _PAGE_WALK;
+ 
+ 	if (static_cpu_has(X86_FEATURE_PCID)) {
+ 		cr3 |= kern_pcid(asid);
+--- a/arch/x86/mm/walk_alias.c
++++ b/arch/x86/mm/walk_alias.c
+@@ -0,0 +1,109 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * A second address of the page tables, for the processor's walker.
++ *
++ * A hypervisor sees one address for each access of the guest's, and with
++ * nested paging it cannot tell the processor, which walks a page table and
++ * marks its entries accessed or dirty, from the kernel, which changes them. Here
++ * CR3 and the entries that lead to a table name it by an address with one more
++ * bit set (`walk_alias`), at which the hypervisor shows the same memory again:
++ * the walker comes by the one address, the kernel by the other. Entries that
++ * lead to a page of data never have the bit.
++ *
++ * _PAGE_TABLE and _KERNPG_TABLE have the bit, and physical_mask does not, so
++ * that every table made from then on is named so, and every reader of an entry
++ * finds the table's own address. The tables made before are changed once, in
++ * setup_arch(), when they are the only ones there are.
++ */
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/mm.h>
++#include <linux/pgtable.h>
++
++#include <asm/cpufeature.h>
++#include <asm/tlbflush.h>
++
++unsigned long walk_alias __ro_after_init;
++EXPORT_SYMBOL(walk_alias);
++SYM_PIC_ALIAS(walk_alias);
++
++static unsigned int walk_bit __initdata;
++
++static int __init walk_bit_setup(char *word)
++{
++	return kstrtouint(word, 0, &walk_bit);
++}
++early_param("virtax.walk", walk_bit_setup);
++
++/* Whether the machine may run on two servers, before walk_alias says so. */
++bool __init walk_alias_wanted(void)
++{
++	return walk_bit;
++}
++
++static unsigned int __init walk_alias_pud(pud_t *puds, pteval_t alias)
++{
++	unsigned int changed = 0, at, in;
++
++	for (at = 0; at < PTRS_PER_PUD; at++) {
++		pud_t *pud = puds + at;
++		pmd_t *pmds;
++
++		if (pud_none(*pud) || pud_leaf(*pud) || !pud_present(*pud))
++			continue;
++		pmds = pud_pgtable(*pud);
++		for (in = 0; in < PTRS_PER_PMD; in++) {
++			pmd_t *pmd = pmds + in;
++
++			if (pmd_none(*pmd) || pmd_leaf(*pmd) || !pmd_present(*pmd))
++				continue;
++			set_pmd(pmd, __pmd(pmd_val(*pmd) | alias));
++			changed++;
++		}
++		set_pud(pud, __pud(pud_val(*pud) | alias));
++		changed++;
++	}
++	return changed;
++}
++
++void __init walk_alias_init(void)
++{
++	unsigned int changed = 0, at, in;
++	pteval_t alias;
++
++	if (!walk_bit)
++		return;
++	alias = BIT_ULL(walk_bit);
++	if (walk_bit < 32 || walk_bit >= boot_cpu_data.x86_phys_bits ||
++	    PFN_PHYS(max_pfn) > alias || boot_cpu_has(X86_FEATURE_PTI)) {
++		pr_warn("page tables: the walker has no second address at bit %u here\n", walk_bit);
++		return;
++	}
++
++	physical_mask &= ~alias;
++	for (at = pgd_index(PAGE_OFFSET); at < PTRS_PER_PGD; at++) {
++		pgd_t *pgd = swapper_pg_dir + at;
++		p4d_t *p4ds;
++
++		if (pgd_none(*pgd))
++			continue;
++		p4ds = p4d_offset(pgd, 0);
++		for (in = 0; in < PTRS_PER_P4D; in++) {
++			p4d_t *p4d = p4ds + in;
++
++			if (p4d_none(*p4d) || p4d_leaf(*p4d))
++				continue;
++			changed += walk_alias_pud(p4d_pgtable(*p4d), alias);
++			set_p4d(p4d, __p4d(p4d_val(*p4d) | alias));
++			changed++;
++		}
++		if (pgtable_l5_enabled()) {
++			set_pgd(pgd, __pgd(pgd_val(*pgd) | alias));
++			changed++;
++		}
++	}
++	walk_alias = alias;
++	load_cr3(swapper_pg_dir);
++	__flush_tlb_all();
++	pr_info("page tables: the walker has them at bit %u, %u entries changed\n", walk_bit, changed);
++}
+--- a/drivers/acpi/acpi_processor.c
++++ b/drivers/acpi/acpi_processor.c
+@@ -227,6 +227,36 @@
+ }
+ 
+ #ifdef CONFIG_ACPI_HOTPLUG_CPU
++#ifdef CONFIG_X86_WALK_ALIAS
++/*
++ * A machine that runs on two servers borrows processors for work that waits for
++ * them now: they are put online as they come, by a work of its own since this is
++ * under the locks that takes. Any other machine leaves that to user space.
++ */
++static struct cpumask came;
++
++static void online_those_that_came(struct work_struct *work)
++{
++	unsigned int cpu;
++
++	for_each_present_cpu(cpu)
++		if (cpumask_test_and_clear_cpu(cpu, &came))
++			add_cpu(cpu);
++}
++
++static DECLARE_WORK(online_work, online_those_that_came);
++
++static void online_soon(unsigned int cpu)
++{
++	if (!walk_alias)
++		return;
++	cpumask_set_cpu(cpu, &came);
++	schedule_work(&online_work);
++}
++#else
++static inline void online_soon(unsigned int cpu) { }
++#endif
++
+ static int acpi_processor_hotadd_init(struct acpi_processor *pr,
+ 				      struct acpi_device *device)
+ {
+@@ -262,6 +292,7 @@
+ 	 * the first time.
+ 	 */
+ 	pr_info("CPU%d has been hot-added\n", pr->id);
++	online_soon(pr->id);
+ 
+ out:
+ 	cpus_write_unlock();
+--- a/include/linux/jiffies.h
++++ b/include/linux/jiffies.h
+@@ -82,7 +82,19 @@
+  * (i.e., at address @jiffies_64 + 4).
+  * See arch/ARCH/kernel/vmlinux.lds.S
+  */
+-extern u64 __cacheline_aligned_in_smp jiffies_64;
++/*
++ * What every tick writes and every processor reads. A machine that runs on two
++ * servers has it all on one page, which each tick takes across once.
++ */
++#ifdef CONFIG_X86_WALK_ALIAS
++#define __tick_data	__section(".data..tick")
++#define __tick_aligned	__aligned(SMP_CACHE_BYTES) __tick_data
++#else
++#define __tick_data
++#define __tick_aligned	__cacheline_aligned_in_smp
++#endif
++
++extern u64 __tick_aligned jiffies_64;
+ extern unsigned long volatile __cacheline_aligned_in_smp __jiffy_arch_data jiffies;
+ 
+ #if (BITS_PER_LONG < 64)
+--- a/include/linux/percpu-defs.h
++++ b/include/linux/percpu-defs.h
+@@ -139,11 +139,11 @@
+  */
+ #define DECLARE_PER_CPU_SHARED_ALIGNED(type, name)			\
+ 	DECLARE_PER_CPU_SECTION(type, name, PER_CPU_SHARED_ALIGNED_SECTION) \
+-	____cacheline_aligned_in_smp
++	____cacheline_internodealigned_in_smp
+ 
+ #define DEFINE_PER_CPU_SHARED_ALIGNED(type, name)			\
+ 	DEFINE_PER_CPU_SECTION(type, name, PER_CPU_SHARED_ALIGNED_SECTION) \
+-	____cacheline_aligned_in_smp
++	____cacheline_internodealigned_in_smp
+ 
+ #define DECLARE_PER_CPU_ALIGNED(type, name)				\
+ 	DECLARE_PER_CPU_SECTION(type, name, PER_CPU_ALIGNED_SECTION)	\
+--- a/include/linux/sched/nohz.h
++++ b/include/linux/sched/nohz.h
+@@ -8,6 +8,7 @@
+ 
+ #ifdef CONFIG_NO_HZ_COMMON
+ extern void nohz_balance_enter_idle(int cpu);
++extern void nohz_balance_left_idle(void);
+ extern int get_nohz_timer_target(void);
+ #else
+ static inline void nohz_balance_enter_idle(int cpu) { }
+--- a/include/linux/sched/signal.h
++++ b/include/linux/sched/signal.h
+@@ -97,6 +97,13 @@
+ 	atomic_t		live;
+ 	int			nr_threads;
+ 	int			quick_threads;
++#ifdef CONFIG_X86_WALK_ALIAS
++	/* The program is on the processors borrowed from another server, all its threads. */
++	bool			far;
++	/* How often it went across, and when it last did. */
++	unsigned int		far_times;
++	unsigned long		far_went;
++#endif
+ 	struct list_head	thread_head;
+ 
+ 	wait_queue_head_t	wait_chldexit;	/* for wait4() */
+--- a/include/linux/vmstat.h
++++ b/include/linux/vmstat.h
+@@ -136,6 +136,29 @@
+  */
+ extern atomic_long_t vm_zone_stat[NR_VM_ZONE_STAT_ITEMS];
+ extern atomic_long_t vm_node_stat[NR_VM_NODE_STAT_ITEMS];
++
++#ifdef CONFIG_X86_WALK_ALIAS
++/*
++ * What the processors borrowed from another server count, on a page of its own: each
++ * large page made or freed is counted here at once, and both servers would want the one
++ * page all the time. They are the second node; who reads a total adds the two.
++ */
++struct vm_far_stat {
++	atomic_long_t zone[NR_VM_ZONE_STAT_ITEMS];
++	atomic_long_t node[NR_VM_NODE_STAT_ITEMS];
++};
++extern struct vm_far_stat vm_far_stat;
++
++#define vm_zone_stat_here(item) (numa_node_id() ? &vm_far_stat.zone[item] : &vm_zone_stat[item])
++#define vm_node_stat_here(item) (numa_node_id() ? &vm_far_stat.node[item] : &vm_node_stat[item])
++#define vm_zone_stat_all(item) (atomic_long_read(&vm_zone_stat[item]) + atomic_long_read(&vm_far_stat.zone[item]))
++#define vm_node_stat_all(item) (atomic_long_read(&vm_node_stat[item]) + atomic_long_read(&vm_far_stat.node[item]))
++#else
++#define vm_zone_stat_here(item) (&vm_zone_stat[item])
++#define vm_node_stat_here(item) (&vm_node_stat[item])
++#define vm_zone_stat_all(item) atomic_long_read(&vm_zone_stat[item])
++#define vm_node_stat_all(item) atomic_long_read(&vm_node_stat[item])
++#endif
+ extern atomic_long_t vm_numa_event[NR_VM_NUMA_EVENT_ITEMS];
+ 
+ #ifdef CONFIG_NUMA
+@@ -163,19 +186,19 @@
+ 				 enum zone_stat_item item)
+ {
+ 	atomic_long_add(x, &zone->vm_stat[item]);
+-	atomic_long_add(x, &vm_zone_stat[item]);
++	atomic_long_add(x, vm_zone_stat_here(item));
+ }
+ 
+ static inline void node_page_state_add(long x, struct pglist_data *pgdat,
+ 				 enum node_stat_item item)
+ {
+ 	atomic_long_add(x, &pgdat->vm_stat[item]);
+-	atomic_long_add(x, &vm_node_stat[item]);
++	atomic_long_add(x, vm_node_stat_here(item));
+ }
+ 
+ static inline unsigned long global_zone_page_state(enum zone_stat_item item)
+ {
+-	long x = atomic_long_read(&vm_zone_stat[item]);
++	long x = vm_zone_stat_all(item);
+ #ifdef CONFIG_SMP
+ 	if (x < 0)
+ 		x = 0;
+@@ -186,7 +209,7 @@
+ static inline
+ unsigned long global_node_page_state_pages(enum node_stat_item item)
+ {
+-	long x = atomic_long_read(&vm_node_stat[item]);
++	long x = vm_node_stat_all(item);
+ #ifdef CONFIG_SMP
+ 	if (x < 0)
+ 		x = 0;
+--- a/kernel/cpu.c
++++ b/kernel/cpu.c
+@@ -44,6 +44,11 @@
+ #include <trace/events/cpuhp.h>
+ 
+ #include "smpboot.h"
++#ifdef CONFIG_X86_WALK_ALIAS
++/* kernel/rcu/rcu.h, which defines the tracepoints of whoever includes it. */
++void rcu_expedite_gp(void);
++void rcu_unexpedite_gp(void);
++#endif
+ 
+ /**
+  * struct cpuhp_cpu_state - Per cpu hotplug state storage
+@@ -1408,6 +1413,11 @@
+ 	if (!cpu_present(cpu))
+ 		return -EINVAL;
+ 
++#ifdef CONFIG_X86_WALK_ALIAS
++	/* Someone waits to have a borrowed processor back. */
++	if (walk_alias)
++		rcu_expedite_gp();
++#endif
+ 	cpus_write_lock();
+ 
+ 	cpuhp_tasks_frozen = tasks_frozen;
+@@ -1452,6 +1462,10 @@
+ 
+ out:
+ 	cpus_write_unlock();
++#ifdef CONFIG_X86_WALK_ALIAS
++	if (walk_alias)
++		rcu_unexpedite_gp();
++#endif
+ 	arch_smt_update();
+ 	return ret;
+ }
+@@ -1689,10 +1703,38 @@
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_X86_WALK_ALIAS
++struct cpu_to_bring_up {
++	unsigned int cpu;
++	enum cpuhp_state target;
++};
++
++static int cpu_up(unsigned int cpu, enum cpuhp_state target);
++
++static long cpu_up_at_home(void *of)
++{
++	struct cpu_to_bring_up *up = of;
++
++	return cpu_up(up->cpu, up->target);
++}
++#endif
++
+ static int cpu_up(unsigned int cpu, enum cpuhp_state target)
+ {
+ 	int err = 0;
+ 
++#ifdef CONFIG_X86_WALK_ALIAS
++	/*
++	 * What starts a processor reaches only those of its own server, and each
++	 * starts at home: the machine's own processors start them all.
++	 */
++	if (walk_alias && tick_nohz_full_cpu(raw_smp_processor_id())) {
++		struct cpu_to_bring_up up = { cpu, target };
++
++		return work_on_cpu(cpumask_first(housekeeping_cpumask(HK_TYPE_KERNEL_NOISE)), cpu_up_at_home, &up);
++	}
++#endif
++
+ 	if (!cpu_possible(cpu)) {
+ 		pr_err("can't online cpu %d because it is not configured as may-hotadd at boot time\n",
+ 		       cpu);
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -814,6 +814,12 @@
+ 			 __alignof__(struct task_struct));
+ 	unsigned long useroffset, usersize;
+ 
++#ifdef CONFIG_X86_WALK_ALIAS
++	/* Two tasks may run on two servers, which would send a page of both to and fro. */
++	if (walk_alias)
++		align = max_t(int, align, PAGE_SIZE);
++#endif
++
+ 	/* create a slab on which task_structs can be allocated */
+ 	task_struct_whitelist(&useroffset, &usersize);
+ 	task_struct_cachep = kmem_cache_create_usercopy("task_struct",
+--- a/kernel/kthread.c
++++ b/kernel/kthread.c
+@@ -339,6 +339,14 @@
+ 		pref = cpumask_of_node(kthread->node);
+ 	}
+ 
++#ifdef CONFIG_X86_WALK_ALIAS
++	/* A thread that serves the processors of another server prefers them. */
++	if (walk_alias && kthread->preferred_affinity && tick_nohz_full_enabled() &&
++	    cpumask_subset(pref, tick_nohz_full_mask) && cpumask_intersects(pref, cpu_online_mask)) {
++		cpumask_copy(cpumask, pref);
++		return;
++	}
++#endif
+ 	cpumask_and(cpumask, pref, housekeeping_cpumask(HK_TYPE_KTHREAD));
+ 	if (cpumask_empty(cpumask))
+ 		cpumask_copy(cpumask, housekeeping_cpumask(HK_TYPE_KTHREAD));
+--- a/kernel/rcu/tree.c
++++ b/kernel/rcu/tree.c
+@@ -2047,6 +2047,20 @@
+ }
+ 
+ /*
++ * How long to wait before every processor is looked at for a quiescent state. To look
++ * at one that is borrowed from another server takes what it keeps of itself across: it
++ * is done four times a second at most while there are any.
++ */
++static unsigned long far_fqs(unsigned long j)
++{
++#ifdef CONFIG_X86_WALK_ALIAS
++	if (walk_alias && cpumask_intersects(cpu_online_mask, tick_nohz_full_mask))
++		return max(j, (unsigned long)HZ / 4);
++#endif
++	return j;
++}
++
++/*
+  * Loop doing repeated quiescent-state forcing until the grace period ends.
+  */
+ static noinline_for_stack void rcu_gp_fqs_loop(void)
+@@ -2057,7 +2071,7 @@
+ 	int ret;
+ 	struct rcu_node *rnp = rcu_get_root();
+ 
+-	j = READ_ONCE(jiffies_till_first_fqs);
++	j = far_fqs(READ_ONCE(jiffies_till_first_fqs));
+ 	if (rcu_state.cbovld)
+ 		gf = RCU_GP_FLAG_OVLD;
+ 	ret = 0;
+@@ -2113,7 +2127,7 @@
+ 			cond_resched_tasks_rcu_qs();
+ 			WRITE_ONCE(rcu_state.gp_activity, jiffies);
+ 			ret = 0; /* Force full wait till next FQS. */
+-			j = READ_ONCE(jiffies_till_next_fqs);
++			j = far_fqs(READ_ONCE(jiffies_till_next_fqs));
+ 		} else {
+ 			/* Deal with stray signal. */
+ 			cond_resched_tasks_rcu_qs();
+--- a/kernel/rcu/tree_nocb.h
++++ b/kernel/rcu/tree_nocb.h
+@@ -1352,6 +1352,18 @@
+  * rcuo CB kthread, spawn it.  Additionally, if the rcuo GP kthread
+  * for this CPU's group has not yet been created, spawn it as well.
+  */
++static void rcu_nocb_prefer(struct task_struct *t, int cpu)
++{
++#ifdef CONFIG_X86_WALK_ALIAS
++	/*
++	 * The callbacks of a processor borrowed from another server free what was
++	 * used there: they run there too, and take none of it across.
++	 */
++	if (walk_alias && tick_nohz_full_cpu(cpu))
++		kthread_affine_preferred(t, tick_nohz_full_mask);
++#endif
++}
++
+ static void rcu_spawn_cpu_nocb_kthread(int cpu)
+ {
+ 	struct rcu_data *rdp = per_cpu_ptr(&rcu_data, cpu);
+@@ -1371,12 +1383,14 @@
+ 	rdp_gp = rdp->nocb_gp_rdp;
+ 	mutex_lock(&rdp_gp->nocb_gp_kthread_mutex);
+ 	if (!rdp_gp->nocb_gp_kthread) {
+-		t = kthread_run(rcu_nocb_gp_kthread, rdp_gp,
+-				"rcuog/%d", rdp_gp->cpu);
++		t = kthread_create(rcu_nocb_gp_kthread, rdp_gp,
++				   "rcuog/%d", rdp_gp->cpu);
+ 		if (WARN_ONCE(IS_ERR(t), "%s: Could not start rcuo GP kthread, OOM is now expected behavior\n", __func__)) {
+ 			mutex_unlock(&rdp_gp->nocb_gp_kthread_mutex);
+ 			goto err;
+ 		}
++		rcu_nocb_prefer(t, rdp_gp->cpu);
++		wake_up_process(t);
+ 		WRITE_ONCE(rdp_gp->nocb_gp_kthread, t);
+ 		if (kthread_prio)
+ 			sched_setscheduler_nocheck(t, SCHED_FIFO, &sp);
+@@ -1389,6 +1403,7 @@
+ 	if (WARN_ONCE(IS_ERR(t), "%s: Could not start rcuo CB kthread, OOM is now expected behavior\n", __func__))
+ 		goto err;
+ 
++	rcu_nocb_prefer(t, cpu);
+ 	if (rcu_rdp_is_offloaded(rdp))
+ 		wake_up_process(t);
+ 	else
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -1212,6 +1212,11 @@
+ 	struct sched_domain *sd;
+ 	const struct cpumask *hk_mask;
+ 
++#ifdef CONFIG_X86_WALK_ALIAS
++	/* A timer of a borrowed processor's wakes tasks of its own: from another server that takes all of both across. */
++	if (walk_alias && !housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE))
++		return cpu;
++#endif
+ 	if (housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE)) {
+ 		if (!idle_cpu(cpu))
+ 			return cpu;
+@@ -3554,6 +3559,28 @@
+ 	return dest_cpu;
+ }
+ 
++#ifdef CONFIG_X86_WALK_ALIAS
++/* The threads of a program are all on the server it is on (fair.c): one that wakes elsewhere comes along. */
++static int select_far_side(struct task_struct *p, int cpu)
++{
++	const struct cpumask *own = housekeeping_cpumask(HK_TYPE_KERNEL_NOISE);
++	int at, found = cpu;
++
++	if (!walk_alias || !p->mm || READ_ONCE(p->signal->far) != cpumask_test_cpu(cpu, own))
++		return cpu;
++	for_each_cpu_and(at, p->cpus_ptr, cpu_active_mask) {
++		if (READ_ONCE(p->signal->far) == cpumask_test_cpu(at, own))
++			continue;
++		found = at;
++		if (available_idle_cpu(at))
++			break;
++	}
++	return found;
++}
++#else
++static inline int select_far_side(struct task_struct *p, int cpu) { return cpu; }
++#endif
++
+ /*
+  * The caller (fork, wakeup) owns p->pi_lock, ->cpus_ptr is stable.
+  */
+@@ -3564,6 +3591,7 @@
+ 
+ 	if (p->nr_cpus_allowed > 1 && !is_migration_disabled(p)) {
+ 		cpu = p->sched_class->select_task_rq(p, cpu, *wake_flags);
++		cpu = select_far_side(p, cpu);
+ 		*wake_flags |= WF_RQ_SELECTED;
+ 	} else {
+ 		cpu = cpumask_any(p->cpus_ptr);
+@@ -5715,12 +5743,22 @@
+ 		queue_delayed_work(system_unbound_wq, dwork, HZ);
+ }
+ 
++/* A processor borrowed from another server ticks for itself, once a second: tick-sched.c. */
++static bool no_remote_tick(void)
++{
++#ifdef CONFIG_X86_WALK_ALIAS
++	return walk_alias;
++#else
++	return false;
++#endif
++}
++
+ static void sched_tick_start(int cpu)
+ {
+ 	int os;
+ 	struct tick_work *twork;
+ 
+-	if (housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE))
++	if (housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE) || no_remote_tick())
+ 		return;
+ 
+ 	WARN_ON_ONCE(!tick_work_cpu);
+@@ -5741,7 +5779,7 @@
+ 	struct tick_work *twork;
+ 	int os;
+ 
+-	if (housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE))
++	if (housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE) || no_remote_tick())
+ 		return;
+ 
+ 	WARN_ON_ONCE(!tick_work_cpu);
+@@ -10783,6 +10821,11 @@
+ 	if (!curr->mm || (curr->flags & (PF_EXITING | PF_KTHREAD)) ||
+ 	    work->next != work)
+ 		return;
++#ifdef CONFIG_X86_WALK_ALIAS
++	/* It only keeps the numbers low, and looks at every processor for that. */
++	if (walk_alias)
++		return;
++#endif
+ 	if (time_before(now, READ_ONCE(curr->mm->mm_cid_next_scan)))
+ 		return;
+ 
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -7358,14 +7358,62 @@
+ 
+ #ifdef CONFIG_NO_HZ_COMMON
+ 
+-static struct {
++#ifdef CONFIG_X86_WALK_ALIAS
++/* Whether the processor is one of those borrowed from another server. */
++static inline bool far_cpu(int cpu)
++{
++	return walk_alias && !housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE);
++}
++#else
++static inline bool far_cpu(int cpu) { return false; }
++#endif
++
++/*
++ * What the idle processors have in common, and write whenever one of them is idle or no
++ * longer is. The processors of a machine that runs on two servers have one for each
++ * server, and look after their own: a single one would go to and fro all the time.
++ */
++struct nohz_side {
+ 	cpumask_var_t idle_cpus_mask;
+ 	atomic_t nr_cpus;
+ 	int has_blocked;		/* Idle CPUS has blocked load */
+ 	int needs_update;		/* Newly idle CPUs need their next_balance collated */
+ 	unsigned long next_balance;     /* in jiffy units */
+ 	unsigned long next_blocked;	/* Next update of blocked load in jiffies */
+-} nohz ____cacheline_aligned;
++#ifdef CONFIG_X86_WALK_ALIAS
++	unsigned long looked;		/* When this side last looked at the other's processors */
++	unsigned long woke;		/* When it last had one of them look for work */
++	/*
++	 * How many tasks each of its processors had, and what they wanted to run of late, as
++	 * that said last: for the other side to read, all of it on one page.
++	 */
++	struct {
++		unsigned int tasks;
++		unsigned int runnable;
++	} said[NR_CPUS] ____cacheline_internodealigned_in_smp;
++#endif
++} ____cacheline_internodealigned_in_smp;
++
++static struct nohz_side nohz_sides[1 + IS_ENABLED(CONFIG_X86_WALK_ALIAS)];
++#define nohz (nohz_sides[far_cpu(raw_smp_processor_id())])
++
++#ifdef CONFIG_X86_WALK_ALIAS
++/* How much more one side has to run than the other before a program goes across: one and a half. */
++#define FAR_SPARE (SCHED_CAPACITY_SCALE * 3 / 2)
++
++static inline void say_tasks(struct rq *rq, unsigned int tasks)
++{
++	int cpu = cpu_of(rq);
++
++	if (!walk_alias)
++		return;
++	if (nohz.said[cpu].tasks != tasks)
++		WRITE_ONCE(nohz.said[cpu].tasks, tasks);
++	WRITE_ONCE(nohz.said[cpu].runnable, tasks ? READ_ONCE(rq->cfs.avg.runnable_avg) : 0);
++}
++#else
++static inline void say_tasks(struct rq *rq, unsigned int tasks) { }
++#endif
+ 
+ #endif /* CONFIG_NO_HZ_COMMON */
+ 
+@@ -9652,6 +9700,69 @@
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_X86_WALK_ALIAS
++#define walk_alias_on() (walk_alias != 0)
++
++/*
++ * Whether a program's threads have had no more than two processors together, by their
++ * averages: more of them had better stay where most processors are the machine's own.
++ * What they ran counts, and not that they waited to: where there is more to run than
++ * there are processors every thread waits, and none would seem small when it matters.
++ */
++static bool far_is_small(struct task_struct *p)
++{
++	unsigned long wanted = 0;
++	struct task_struct *t;
++
++	if (READ_ONCE(p->signal->nr_threads) > 64)
++		return false;
++	rcu_read_lock();
++	for_each_thread(p, t)
++		wanted += READ_ONCE(t->se.avg.util_avg);
++	rcu_read_unlock();
++	return wanted <= 2 * SCHED_CAPACITY_SCALE + SCHED_CAPACITY_SCALE / 4;
++}
++
++/*
++ * Whether a thread may go to a processor of the other server. A program goes whole,
++ * since its threads have its memory in common: once one has gone, the others follow.
++ * The first to go has run for long, and so likely will, for the memory takes a while
++ * to follow; and it wanted a processor nearly all that time. What has only begun, or
++ * waits for a disk, mostly works on what all have in common, and is done here sooner.
++ * And it waited for one a quarter of its time: a program that only made way for a
++ * moment to a thread of its own gains nothing elsewhere.
++ */
++static bool far_may_go(struct task_struct *p, int cpu)
++{
++	unsigned int times = READ_ONCE(p->signal->far_times);
++
++	if (!p->mm || atomic_read(&p->mm->mm_users) > READ_ONCE(p->signal->nr_threads))
++		return false;
++	if (READ_ONCE(p->signal->far) == far_cpu(cpu))
++		return true;
++	/* Its memory has only just followed it: the more often it went, the longer it stays. */
++	if (times && time_before(jiffies, READ_ONCE(p->signal->far_went) + (5 * HZ << min(times - 1, 5U))))
++		return false;
++	return p->se.sum_exec_runtime > 2 * NSEC_PER_SEC &&
++	       READ_ONCE(p->se.avg.runnable_avg) > SCHED_CAPACITY_SCALE * 3 / 4 &&
++	       READ_ONCE(p->se.avg.runnable_avg) >= READ_ONCE(p->se.avg.util_avg) + SCHED_CAPACITY_SCALE / 4 &&
++	       far_is_small(p);
++}
++
++static inline void far_goes(struct task_struct *p, int cpu)
++{
++	if (walk_alias && p->mm && READ_ONCE(p->signal->far) != far_cpu(cpu)) {
++		WRITE_ONCE(p->signal->far, far_cpu(cpu));
++		WRITE_ONCE(p->signal->far_went, jiffies);
++		WRITE_ONCE(p->signal->far_times, READ_ONCE(p->signal->far_times) + 1);
++	}
++}
++#else
++#define walk_alias_on() false
++static inline bool far_may_go(struct task_struct *p, int cpu) { return true; }
++static inline void far_goes(struct task_struct *p, int cpu) { }
++#endif
++
+ /*
+  * can_migrate_task - may task p from runqueue rq be migrated to this_cpu?
+  */
+@@ -9689,6 +9800,9 @@
+ 	    task_is_ineligible_on_dst_cpu(p, env->dst_cpu))
+ 		return 0;
+ 
++	if (walk_alias_on() && (env->sd->flags & SD_NUMA) && !far_may_go(p, env->dst_cpu))
++		return 0;
++
+ 	/* Disregard percpu kthreads; they are where they need to be. */
+ 	if (kthread_is_per_cpu(p))
+ 		return 0;
+@@ -9779,6 +9893,9 @@
+ 	WARN_ON(task_current(env->src_rq, p));
+ 	WARN_ON(task_current_donor(env->src_rq, p));
+ 
++	if (env->sd->flags & SD_NUMA)
++		far_goes(p, env->dst_cpu);
++
+ 	deactivate_task(env->src_rq, p, DEQUEUE_NOCLOCK);
+ 	set_task_cpu(p, env->dst_cpu);
+ }
+@@ -11588,6 +11705,50 @@
+  *
+  * Return:	- The busiest group if imbalance exists.
+  */
++#ifdef CONFIG_X86_WALK_ALIAS
++/*
++ * Since when the processors of each server could have had a task of the other's, when
++ * that was last seen, and when each processor last had one. The first of a server's
++ * processors has the first two for all of them.
++ */
++static DEFINE_PER_CPU(unsigned long, far_since);
++static DEFINE_PER_CPU(unsigned long, far_seen);
++static DEFINE_PER_CPU(unsigned long, far_had);
++
++/*
++ * Whether a task may come here from another server. All its memory comes with it,
++ * which takes longer than most waits for a processor: so only to a processor that
++ * is idle, from a side with more to run than it has processors at one look and still
++ * at the next; and one a second at most. That side has had a program and a half more to
++ * run than this one of late: two that are as busy only seem uneven for a moment, whenever
++ * a program waits, and would trade theirs for ever.
++ */
++static bool far_task_wanted(struct lb_env *env, struct sg_lb_stats *busiest, struct sg_lb_stats *local)
++{
++	int first = cpumask_first(sched_group_span(env->sd->groups));
++	unsigned long *since = per_cpu_ptr(&far_since, first);
++	unsigned long *seen = per_cpu_ptr(&far_seen, first);
++	unsigned long *had = per_cpu_ptr(&far_had, env->dst_cpu);
++
++	if (!env->idle || busiest->sum_h_nr_running <= busiest->group_weight ||
++	    busiest->group_runnable < local->group_runnable + FAR_SPARE) {
++		if (*since)
++			*since = 0;
++		return false;
++	}
++	if (!*since || time_after(jiffies, *seen + HZ)) {
++		*since = jiffies | 1;
++		*seen = jiffies;
++		return false;
++	}
++	*seen = jiffies;
++	if (time_before(jiffies, *since + HZ / 10) || (*had && time_before(jiffies, *had + HZ)))
++		return false;
++	*had = jiffies | 1;
++	return true;
++}
++#endif
++
+ static struct sched_group *sched_balance_find_src_group(struct lb_env *env)
+ {
+ 	struct sg_lb_stats *local, *busiest;
+@@ -11607,6 +11768,16 @@
+ 
+ 	busiest = &sds.busiest_stat;
+ 
++#ifdef CONFIG_X86_WALK_ALIAS
++	if (walk_alias && (env->sd->flags & SD_NUMA)) {
++		if (!far_task_wanted(env, busiest, &sds.local_stat))
++			goto out_balanced;
++		env->migration_type = migrate_task;
++		env->imbalance = 1;
++		return sds.busiest;
++	}
++#endif
++
+ 	/* Misfit tasks should be dealt with regardless of the avg load */
+ 	if (busiest->group_type == group_misfit_task)
+ 		goto force_balance;
+@@ -11910,6 +12081,12 @@
+ {
+ 	struct sched_domain *sd = env->sd;
+ 
++#ifdef CONFIG_X86_WALK_ALIAS
++	/* A task that runs is never sent to another server. */
++	if (walk_alias && (sd->flags & SD_NUMA))
++		return 0;
++#endif
++
+ 	if (asym_active_balance(env))
+ 		return 1;
+ 
+@@ -11963,6 +12140,10 @@
+ 		return 1;
+ 	}
+ 
++	/* Every idle processor may have a task of the other server's from one look. */
++	if (walk_alias_on() && (env->sd->flags & SD_NUMA))
++		return idle_cpu(env->dst_cpu);
++
+ 	cpumask_copy(swb_cpus, group_balance_mask(sg));
+ 	/* Try to find first idle CPU */
+ 	for_each_cpu_and(cpu, swb_cpus, env->cpus) {
+@@ -12510,6 +12691,51 @@
+  *
+  * Balancing parameters are set up in init_sched_domains.
+  */
++#ifdef CONFIG_X86_WALK_ALIAS
++/* Once in `apart`, for all the processors of a side together: those that come in the same tick are one. */
++static bool side_may(unsigned long *when, unsigned long apart)
++{
++	unsigned long last = READ_ONCE(*when), now = jiffies | 1;
++
++	if (last == now)
++		return true;
++	if (last && time_before(jiffies, last + apart))
++		return false;
++	return try_cmpxchg(when, &last, now);
++}
++
++/*
++ * Whether to look for work on the other server's processors now. To look at each takes
++ * what it keeps of itself across, and back at its next step, and has the borrowed ones
++ * held still each time where the machine is to outlive their server. So it is not done
++ * often, and first by what they said, all of it on one page: only a side that has more
++ * tasks than processors, and has had clearly more to run than this one, has any to spare.
++ */
++static bool look_across(struct sched_domain *sd, int this_cpu)
++{
++	bool far = far_cpu(this_cpu);
++	unsigned int cpu, tasks = 0, cpus = 0;
++	unsigned long theirs = 0, ours = 0;
++
++	if (!walk_alias || !(sd->flags & SD_NUMA))
++		return true;
++	if (!side_may(&nohz_sides[far].looked, far ? HZ / 5 : HZ / 2))
++		return false;
++	for_each_cpu_and(cpu, sched_domain_span(sd), cpu_online_mask) {
++		if (far_cpu(cpu) == far) {
++			ours += READ_ONCE(nohz_sides[far].said[cpu].runnable);
++			continue;
++		}
++		theirs += READ_ONCE(nohz_sides[!far].said[cpu].runnable);
++		tasks += READ_ONCE(nohz_sides[!far].said[cpu].tasks);
++		cpus++;
++	}
++	return tasks > cpus && theirs >= ours + FAR_SPARE;
++}
++#else
++static inline bool look_across(struct sched_domain *sd, int this_cpu) { return true; }
++#endif
++
+ static void sched_balance_domains(struct rq *rq, enum cpu_idle_type idle)
+ {
+ 	int continue_balancing = 1;
+@@ -12544,7 +12770,7 @@
+ 		}
+ 
+ 		interval = get_sd_balance_interval(sd, busy);
+-		if (time_after_eq(jiffies, sd->last_balance + interval)) {
++		if (time_after_eq(jiffies, sd->last_balance + interval) && look_across(sd, cpu)) {
+ 			if (sched_balance_rq(cpu, rq, sd, idle, &continue_balancing)) {
+ 				/*
+ 				 * The LBF_DST_PINNED logic could have changed
+@@ -12588,6 +12814,17 @@
+ }
+ 
+ #ifdef CONFIG_NO_HZ_COMMON
++/* Whether a task waits here for a processor that one borrowed from another server could be. */
++static inline bool far_may_help(struct rq *rq)
++{
++#ifdef CONFIG_X86_WALK_ALIAS
++	return walk_alias && rq->nr_running >= 2 && !far_cpu(cpu_of(rq)) &&
++	       cpumask_intersects(cpu_online_mask, tick_nohz_full_mask);
++#else
++	return false;
++#endif
++}
++
+ /*
+  * NOHZ idle load balancing (ILB) details:
+  *
+@@ -12595,12 +12832,15 @@
+  *   needed, they will kick the idle load balancer, which then does idle
+  *   load balancing for all the idle CPUs.
+  */
+-static inline int find_new_ilb(void)
++static inline int find_new_ilb(unsigned int flags)
+ {
+ 	const struct cpumask *hk_mask;
+ 	int ilb_cpu;
+ 
+ 	hk_mask = housekeeping_cpumask(HK_TYPE_KERNEL_NOISE);
++	/* None of the borrowed processors keeps house: one of them does for the others. */
++	if (far_cpu(smp_processor_id()))
++		hk_mask = cpu_online_mask;
+ 
+ 	for_each_cpu_and(ilb_cpu, nohz.idle_cpus_mask, hk_mask) {
+ 
+@@ -12611,6 +12851,20 @@
+ 			return ilb_cpu;
+ 	}
+ 
++#ifdef CONFIG_X86_WALK_ALIAS
++	/*
++	 * A processor borrowed from another server is left alone while it has no
++	 * work, and one of the machine's own finds it some when it is idle itself.
++	 * When none is, there is work to spare: the borrowed one comes for it.
++	 */
++	if (walk_alias && !far_cpu(smp_processor_id()) && (flags & NOHZ_BALANCE_KICK) && side_may(&nohz.woke, HZ / 4)) {
++		/* Those in the mask are idle: tick_nohz_idle_exit() takes a borrowed one out at once. */
++		ilb_cpu = cpumask_first(nohz_sides[1].idle_cpus_mask);
++		if (ilb_cpu < nr_cpu_ids)
++			return ilb_cpu;
++	}
++#endif
++
+ 	return -1;
+ }
+ 
+@@ -12632,7 +12886,7 @@
+ 	if (flags & NOHZ_BALANCE_KICK)
+ 		nohz.next_balance = jiffies+1;
+ 
+-	ilb_cpu = find_new_ilb();
++	ilb_cpu = find_new_ilb(flags);
+ 	if (ilb_cpu < 0)
+ 		return;
+ 
+@@ -12682,9 +12936,9 @@
+ 
+ 	/*
+ 	 * None are in tickless mode and hence no need for NOHZ idle load
+-	 * balancing:
++	 * balancing: unless there may be one on another server for what waits here.
+ 	 */
+-	if (likely(!atomic_read(&nohz.nr_cpus)))
++	if (likely(!atomic_read(&nohz.nr_cpus)) && !far_may_help(rq))
+ 		return;
+ 
+ 	if (READ_ONCE(nohz.has_blocked) &&
+@@ -12803,12 +13057,21 @@
+ 		return;
+ 
+ 	rq->nohz_tick_stopped = 0;
++	say_tasks(rq, 1);
+ 	cpumask_clear_cpu(rq->cpu, nohz.idle_cpus_mask);
+ 	atomic_dec(&nohz.nr_cpus);
+ 
+ 	set_cpu_sd_state_busy(rq->cpu);
+ }
+ 
++#ifdef CONFIG_X86_WALK_ALIAS
++/* A borrowed processor leaves idle: one that is busy has no tick to say so by. */
++void nohz_balance_left_idle(void)
++{
++	nohz_balance_exit_idle(this_rq());
++}
++#endif
++
+ static void set_cpu_sd_state_idle(int cpu)
+ {
+ 	struct sched_domain *sd;
+@@ -12860,6 +13123,7 @@
+ 		return;
+ 
+ 	rq->nohz_tick_stopped = 1;
++	say_tasks(rq, 0);
+ 
+ 	cpumask_set_cpu(cpu, nohz.idle_cpus_mask);
+ 	atomic_inc(&nohz.nr_cpus);
+@@ -13278,6 +13542,7 @@
+ 	if (unlikely(on_null_domain(rq) || !cpu_active(cpu_of(rq))))
+ 		return;
+ 
++	say_tasks(rq, rq->cfs.h_nr_runnable);
+ 	if (time_after_eq(jiffies, rq->next_balance))
+ 		raise_softirq(SCHED_SOFTIRQ);
+ 
+@@ -14209,8 +14474,10 @@
+ 	open_softirq(SCHED_SOFTIRQ, sched_balance_softirq);
+ 
+ #ifdef CONFIG_NO_HZ_COMMON
+-	nohz.next_balance = jiffies;
+-	nohz.next_blocked = jiffies;
+-	zalloc_cpumask_var(&nohz.idle_cpus_mask, GFP_NOWAIT);
++	for (i = 0; i < ARRAY_SIZE(nohz_sides); i++) {
++		nohz_sides[i].next_balance = jiffies;
++		nohz_sides[i].next_blocked = jiffies;
++		zalloc_cpumask_var(&nohz_sides[i].idle_cpus_mask, GFP_NOWAIT);
++	}
+ #endif
+ }
+--- a/kernel/sched/topology.c
++++ b/kernel/sched/topology.c
+@@ -1707,6 +1707,15 @@
+ 				       SD_BALANCE_FORK |
+ 				       SD_WAKE_AFFINE);
+ 		}
++#ifdef CONFIG_X86_WALK_ALIAS
++		/* To look at a processor on another server takes its data across. */
++		if (walk_alias) {
++			sd->min_interval *= 4;
++			sd->max_interval *= 4;
++			sd->balance_interval *= 4;
++			sd->flags &= ~(SD_BALANCE_NEWIDLE | SD_BALANCE_EXEC | SD_BALANCE_FORK | SD_WAKE_AFFINE);
++		}
++#endif
+ 
+ #endif /* CONFIG_NUMA */
+ 	} else {
+--- a/kernel/time/jiffies.c
++++ b/kernel/time/jiffies.c
+@@ -40,8 +40,8 @@
+ 	.max_cycles		= 10,
+ };
+ 
+-__cacheline_aligned_in_smp DEFINE_RAW_SPINLOCK(jiffies_lock);
+-__cacheline_aligned_in_smp seqcount_raw_spinlock_t jiffies_seq =
++__tick_aligned DEFINE_RAW_SPINLOCK(jiffies_lock);
++__tick_aligned seqcount_raw_spinlock_t jiffies_seq =
+ 	SEQCNT_RAW_SPINLOCK_ZERO(jiffies_seq, &jiffies_lock);
+ 
+ #if (BITS_PER_LONG < 64)
+--- a/kernel/time/tick-common.c
++++ b/kernel/time/tick-common.c
+@@ -32,7 +32,7 @@
+  * CPU which handles the tick and protected by jiffies_lock. There is
+  * no requirement to write hold the jiffies seqcount for it.
+  */
+-ktime_t tick_next_period;
++ktime_t tick_next_period __tick_data;
+ 
+ /*
+  * tick_do_timer_cpu is a timer core internal variable which holds the CPU NR
+--- a/kernel/time/tick-sched.c
++++ b/kernel/time/tick-sched.c
+@@ -49,11 +49,31 @@
+  * jiffies_lock and jiffies_seq. tick_nohz_next_event() needs to get a
+  * consistent view of jiffies and last_jiffies_update.
+  */
+-static ktime_t last_jiffies_update;
++static ktime_t last_jiffies_update __tick_data;
+ 
+ /*
+  * Must be called with interrupts disabled !
+  */
++#ifdef CONFIG_X86_WALK_ALIAS
++/*
++ * Whether the time of day is to be brought forward now. It is by the counter either
++ * way: this only keeps what is added to it small. A machine that runs on two servers
++ * does so ten times a second, since whoever asks the time there reads that page.
++ */
++static bool tick_brings_time(void)
++{
++	static unsigned long brought;
++
++	if (walk_alias && cpumask_intersects(cpu_online_mask, tick_nohz_full_mask) &&
++	    time_before(jiffies, brought + HZ / 10))
++		return false;
++	brought = jiffies;
++	return true;
++}
++#else
++static inline bool tick_brings_time(void) { return true; }
++#endif
++
+ static void tick_do_update_jiffies64(ktime_t now)
+ {
+ 	unsigned long ticks = 1;
+@@ -146,7 +166,8 @@
+ 	calc_global_load();
+ 
+ 	raw_spin_unlock(&jiffies_lock);
+-	update_wall_time();
++	if (tick_brings_time())
++		update_wall_time();
+ }
+ 
+ /*
+@@ -1090,10 +1111,19 @@
+ #ifdef CONFIG_NO_HZ_FULL
+ static void tick_nohz_full_stop_tick(struct tick_sched *ts, int cpu)
+ {
+-	if (tick_nohz_next_event(ts, cpu))
++	if (tick_nohz_next_event(ts, cpu)) {
++#ifdef CONFIG_X86_WALK_ALIAS
++		/*
++		 * The scheduler wants a tick a second. One done for it by a processor
++		 * of the other server takes all it keeps of itself across: it ticks here.
++		 */
++		if (walk_alias)
++			ts->timer_expires = min_t(u64, ts->timer_expires, ts->timer_expires_base + NSEC_PER_SEC);
++#endif
+ 		tick_nohz_stop_tick(ts, cpu);
+-	else
++	} else {
+ 		tick_nohz_retain_tick(ts);
++	}
+ }
+ #endif /* CONFIG_NO_HZ_FULL */
+ 
+@@ -1244,6 +1274,15 @@
+ 		if (!was_stopped && tick_sched_flag_test(ts, TS_FLAG_STOPPED)) {
+ 			ts->idle_jiffies = ts->last_jiffies;
+ 			nohz_balance_enter_idle(cpu);
++#ifdef CONFIG_X86_WALK_ALIAS
++		} else if (was_stopped && walk_alias) {
++			/*
++			 * A processor borrowed from another server had no tick
++			 * while it was busy either: it says all the same that it
++			 * is idle now, so that it is found when there is work.
++			 */
++			nohz_balance_enter_idle(cpu);
++#endif
+ 		}
+ 	} else {
+ 		tick_nohz_retain_tick(ts);
+@@ -1480,6 +1519,10 @@
+ 
+ 	if (tick_stopped)
+ 		tick_nohz_idle_update_tick(ts, now);
++#ifdef CONFIG_X86_WALK_ALIAS
++	if (walk_alias && tick_nohz_full_cpu(smp_processor_id()))
++		nohz_balance_left_idle();
++#endif
+ 
+ 	local_irq_enable();
+ }
+--- a/kernel/time/timekeeping.c
++++ b/kernel/time/timekeeping.c
+@@ -57,7 +57,7 @@
+ 	raw_spinlock_t		lock;
+ } ____cacheline_aligned;
+ 
+-static struct tk_data timekeeper_data[TIMEKEEPERS_MAX];
++static struct tk_data timekeeper_data[TIMEKEEPERS_MAX] __tick_data;
+ 
+ /* The core timekeeper */
+ #define tk_core		(timekeeper_data[TIMEKEEPER_CORE])
+@@ -136,13 +136,13 @@
+ 		.shift		= 0,				\
+ 	}
+ 
+-static struct tk_fast tk_fast_mono ____cacheline_aligned = {
++static struct tk_fast tk_fast_mono ____cacheline_aligned __tick_data = {
+ 	.seq     = SEQCNT_LATCH_ZERO(tk_fast_mono.seq),
+ 	.base[0] = FAST_TK_INIT,
+ 	.base[1] = FAST_TK_INIT,
+ };
+ 
+-static struct tk_fast tk_fast_raw  ____cacheline_aligned = {
++static struct tk_fast tk_fast_raw  ____cacheline_aligned __tick_data = {
+ 	.seq     = SEQCNT_LATCH_ZERO(tk_fast_raw.seq),
+ 	.base[0] = FAST_TK_INIT,
+ 	.base[1] = FAST_TK_INIT,
+--- a/kernel/time/timer.c
++++ b/kernel/time/timer.c
+@@ -58,7 +58,7 @@
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/timer.h>
+ 
+-__visible u64 jiffies_64 __cacheline_aligned_in_smp = INITIAL_JIFFIES;
++__visible u64 jiffies_64 __tick_aligned = INITIAL_JIFFIES;
+ 
+ EXPORT_SYMBOL(jiffies_64);
+ 
+--- a/kernel/time/timer_migration.c
++++ b/kernel/time/timer_migration.c
+@@ -1453,6 +1453,10 @@
+ 	int migrator;
+ 	u64 firstexp;
+ 
++#ifdef CONFIG_X86_WALK_ALIAS
++	if (walk_alias && tick_nohz_full_cpu(cpu))
++		return 0;
++#endif
+ 	raw_spin_lock_irq(&tmc->lock);
+ 	tmc->online = false;
+ 	WRITE_ONCE(tmc->wakeup, KTIME_MAX);
+@@ -1480,6 +1484,11 @@
+ 	/* Check whether CPU data was successfully initialized */
+ 	if (WARN_ON_ONCE(!tmc->tmgroup))
+ 		return -EINVAL;
++#ifdef CONFIG_X86_WALK_ALIAS
++	/* A processor of another server keeps its timers, and takes no one else's. */
++	if (walk_alias && tick_nohz_full_cpu(cpu))
++		return 0;
++#endif
+ 
+ 	raw_spin_lock_irq(&tmc->lock);
+ 	trace_tmigr_cpu_online(tmc);
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -69,6 +69,15 @@
+ 	(1<<TRANSPARENT_HUGEPAGE_USE_ZERO_PAGE_FLAG);
+ 
+ static struct shrinker *deferred_split_shrinker;
++static bool far_split_queues(void)
++{
++#ifdef CONFIG_X86_WALK_ALIAS
++	return walk_alias;
++#else
++	return false;
++#endif
++}
++
+ static unsigned long deferred_split_count(struct shrinker *shrink,
+ 					  struct shrink_control *sc);
+ static unsigned long deferred_split_scan(struct shrinker *shrink,
+@@ -1158,6 +1167,11 @@
+ 
+ static struct deferred_split *memcg_split_queue(int nid, struct mem_cgroup *memcg)
+ {
++#ifdef CONFIG_X86_WALK_ALIAS
++	/* Each large page a program takes is put on the queue: one for both servers would go to and fro. */
++	if (walk_alias)
++		return split_queue_node(nid);
++#endif
+ 	return memcg ? &memcg->deferred_split_queue : split_queue_node(nid);
+ }
+ #else
+@@ -4322,7 +4336,7 @@
+ 	struct deferred_split *ds_queue = &pgdata->deferred_split_queue;
+ 
+ #ifdef CONFIG_MEMCG
+-	if (sc->memcg)
++	if (sc->memcg && !far_split_queues())
+ 		ds_queue = &sc->memcg->deferred_split_queue;
+ #endif
+ 	return READ_ONCE(ds_queue->split_queue_len);
+--- a/mm/khugepaged.c
++++ b/mm/khugepaged.c
+@@ -400,6 +400,11 @@
+ 
+ static bool hugepage_pmd_enabled(void)
+ {
++#ifdef CONFIG_X86_WALK_ALIAS
++	/* It goes through every program's memory, and those on another server's have to give it up for that. */
++	if (walk_alias)
++		return false;
++#endif
+ 	/*
+ 	 * We cover the anon, shmem and the file-backed case here; file-backed
+ 	 * hugepages, when configured in, are determined by the global control.
+--- a/mm/slab_common.c
++++ b/mm/slab_common.c
+@@ -119,6 +119,22 @@
+ }
+ #endif
+ 
++#ifdef CONFIG_X86_WALK_ALIAS
++/*
++ * What the kernel keeps of one program, and writes all the time it runs, has pages of
++ * its own on a machine that runs on two servers: the program may be on one and its
++ * neighbour in the slab on the other.
++ */
++static bool is_a_programs_own(const char *name)
++{
++	static const char * const own[] = { "filp", "signal_cache", "sighand_cache", "files_cache", "mm_struct" };
++
++	return walk_alias && match_string(own, ARRAY_SIZE(own), name) >= 0;
++}
++#else
++static inline bool is_a_programs_own(const char *name) { return false; }
++#endif
++
+ /*
+  * Figure out what the alignment of the objects will be given a set of
+  * flags, a user specified alignment and the size of the objects.
+@@ -137,6 +153,11 @@
+ 		unsigned int ralign;
+ 
+ 		ralign = cache_line_size();
++#ifdef CONFIG_X86_WALK_ALIAS
++		/* Two such objects may be used on two servers, which have pages in common, not lines. */
++		if (walk_alias && size >= 512)
++			ralign = PAGE_SIZE / 4;
++#endif
+ 		while (size <= ralign / 2)
+ 			ralign /= 2;
+ 		align = max(align, ralign);
+@@ -367,6 +388,8 @@
+ 	}
+ 
+ 	args->align = calculate_alignment(flags, args->align, object_size);
++	if (is_a_programs_own(name))
++		args->align = PAGE_SIZE;
+ 	s = create_cache(cache_name, object_size, args, flags);
+ 	if (IS_ERR(s)) {
+ 		err = PTR_ERR(s);
+--- a/mm/slub.c
++++ b/mm/slub.c
+@@ -8682,6 +8682,11 @@
+ 
+ #ifdef CONFIG_NUMA
+ 	s->remote_node_defrag_ratio = 1000;
++#ifdef CONFIG_X86_WALK_ALIAS
++	/* Objects of the two servers have no page in common: a new one is made sooner. */
++	if (walk_alias)
++		s->remote_node_defrag_ratio = 0;
++#endif
+ #endif
+ 
+ 	/* Initialize the pre-computed randomized freelist if slab is up */
+--- a/mm/vmstat.c
++++ b/mm/vmstat.c
+@@ -162,8 +162,12 @@
+  *
+  * vm_stat contains the global counters
+  */
+-atomic_long_t vm_zone_stat[NR_VM_ZONE_STAT_ITEMS] __cacheline_aligned_in_smp;
+-atomic_long_t vm_node_stat[NR_VM_NODE_STAT_ITEMS] __cacheline_aligned_in_smp;
++atomic_long_t vm_zone_stat[NR_VM_ZONE_STAT_ITEMS] ____cacheline_internodealigned_in_smp;
++atomic_long_t vm_node_stat[NR_VM_NODE_STAT_ITEMS] ____cacheline_internodealigned_in_smp;
++#ifdef CONFIG_X86_WALK_ALIAS
++struct vm_far_stat vm_far_stat ____cacheline_internodealigned_in_smp;
++EXPORT_SYMBOL(vm_far_stat);
++#endif
+ atomic_long_t vm_numa_event[NR_VM_NUMA_EVENT_ITEMS] __cacheline_aligned_in_smp;
+ EXPORT_SYMBOL(vm_zone_stat);
+ EXPORT_SYMBOL(vm_node_stat);
+@@ -260,6 +264,11 @@
+ 	mem = zone_managed_pages(zone) >> (27 - PAGE_SHIFT);
+ 
+ 	threshold = 2 * fls(num_online_cpus()) * (1 + fls(mem));
++#ifdef CONFIG_X86_WALK_ALIAS
++	/* The most there may be: each update of the sums goes to another server. */
++	if (walk_alias)
++		threshold = 125;
++#endif
+ 
+ 	/*
+ 	 * Maximum threshold is 125
+@@ -780,13 +789,13 @@
+ 
+ 	for (i = 0; i < NR_VM_ZONE_STAT_ITEMS; i++)
+ 		if (zone_diff[i]) {
+-			atomic_long_add(zone_diff[i], &vm_zone_stat[i]);
++			atomic_long_add(zone_diff[i], vm_zone_stat_here(i));
+ 			changed = true;
+ 	}
+ 
+ 	for (i = 0; i < NR_VM_NODE_STAT_ITEMS; i++)
+ 		if (node_diff[i]) {
+-			atomic_long_add(node_diff[i], &vm_node_stat[i]);
++			atomic_long_add(node_diff[i], vm_node_stat_here(i));
+ 			changed = true;
+ 	}
+ 	return changed;
+@@ -2011,7 +2020,7 @@
+ 		case NR_FREE_CMA_PAGES:
+ 			continue;
+ 		}
+-		val = atomic_long_read(&vm_zone_stat[i]);
++		val = vm_zone_stat_all(i);
+ 		if (val < 0) {
+ 			pr_warn("%s: %s %ld\n",
+ 				__func__, zone_stat_name(i), val);
+@@ -2025,7 +2034,7 @@
+ 		case NR_WRITEBACK:
+ 			continue;
+ 		}
+-		val = atomic_long_read(&vm_node_stat[i]);
++		val = vm_node_stat_all(i);
+ 		if (val < 0) {
+ 			pr_warn("%s: %s %ld\n",
+ 				__func__, node_stat_name(i), val);
+--- a/net/ipv4/tcp.c
++++ b/net/ipv4/tcp.c
+@@ -3092,7 +3092,12 @@
+ 
+ static int tcp_orphan_cache;
+ static struct timer_list tcp_orphan_timer;
++#ifdef CONFIG_X86_WALK_ALIAS
++/* It adds up what every processor counts, those on another server among them. */
++#define TCP_ORPHAN_TIMER_PERIOD (walk_alias ? 10 * HZ : msecs_to_jiffies(100))
++#else
+ #define TCP_ORPHAN_TIMER_PERIOD msecs_to_jiffies(100)
++#endif
+ 
+ static void tcp_orphan_update(struct timer_list *unused)
+ {

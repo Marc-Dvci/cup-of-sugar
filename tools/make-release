@@ -1,0 +1,65 @@
+#!/bin/bash
+# make-release SOURCE OFFICIAL KERNEL OUT [VERSION]: a virtax release that can straddle, made of an official one: our programs, host module and vx
+# in place of its own, and one more guest kernel beside its own. virtax's own installer installs it, unchanged.
+#   SOURCE    virtax's source with our patches     OFFICIAL  where the official release's files are, or are to be fetched to
+#   KERNEL    the guest kernel, bzImage-straddle   OUT       where releases/VERSION goes, to be served over HTTP
+# PROFILE=quick builds in minutes with less optimisation, for tests; without it the programs are built as virtax's release builds them.
+set -euo pipefail
+mkdir -p "$2"; source=$(realpath "$1") official=$(realpath "$2") kernel=$(realpath "$3") out=$4 version=${5:-0.1.23-straddle}
+into=$out/releases/$version; rm -rf "$out"/releases/0.1.23-straddle*; mkdir -p "$into"; into=$(realpath "$into")
+scratch=$(mktemp -d); trap 'rm -rf "$scratch"' EXIT
+say() { echo "straddle: $*"; }
+for file in SHA256SUMS manifest.json virtax-server-linux-x86_64.tar.gz vx-linux-x86_64.tar.gz virtax-guest-x86_64.tar.gz virtax-install-linux-x86_64; do
+    [ -s "$official/$file" ] || curl -fsSL --retry 3 -o "$official/$file" "https://storage.googleapis.com/virtax-releases/releases/0.1.23/$file"
+done
+(cd "$official" && sha256sum --check --quiet --ignore-missing SHA256SUMS)
+
+# Said to cargo, never in the environment: the eBPF programs, which a build of cargo's own within makes, keep virtax's settings.
+quick=(); [ "${PROFILE:-}" != quick ] || quick=(--config 'profile.release.lto="off"' --config profile.release.codegen-units=16 --config "profile.release.opt-level=${OPT:-1}")
+cd "$source"
+say "building the programs"
+VIRTAX_RELEASE=$version cargo build --release ${quick[@]+"${quick[@]}"} --package virtax-control --package virtax-worker --package virtax-vmm --package virtax-ingress --package virtax-cli \
+    --message-format=short >"$scratch/build.log" 2>&1 || { grep -E "error" "$scratch/build.log" | head -20; say "the programs did not build"; exit 1; }
+bin=${CARGO_TARGET_DIR:-target}/release
+cluster=$(cargo build --release ${quick[@]+"${quick[@]}"} --package virtax-cluster --message-format=json 2>/dev/null | python3 -c '
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("reason") == "build-script-executed":
+        for key, value in message.get("env", []):
+            if key == "VIRTAX_CLUSTER_BUILD": print(value)')
+applies=$("$bin/virtax-control" applies)
+say "cluster build $cluster, rules $applies"
+
+say "packing the servers' programs"
+mkdir "$scratch/server"; tar -xzf "$official/virtax-server-linux-x86_64.tar.gz" -C "$scratch/server"
+for program in virtax-control virtax-worker virtax-vmm virtax-ingress; do install -m 0755 -s "$bin/$program" "$scratch/server/bin/$program"; done
+tar -C "$scratch/server" -czf "$into/virtax-server-linux-x86_64.tar.gz" .
+mkdir "$scratch/cli"; tar -xzf "$official/vx-linux-x86_64.tar.gz" -C "$scratch/cli"
+install -m 0755 -s "$bin/vx" "$scratch/cli/vx"; tar -C "$scratch/cli" -czf "$into/vx-linux-x86_64.tar.gz" .
+
+say "packing the guest: one more kernel"
+mkdir "$scratch/guest"; tar -xzf "$official/virtax-guest-x86_64.tar.gz" -C "$scratch/guest"
+install -m 0644 "$kernel" "$scratch/guest/bzImage-straddle"
+tar -C "$scratch/guest" -czf "$into/virtax-guest-x86_64.tar.gz" .
+
+say "packing the host module's source"
+module=$(release/build-host-dkms "$version" "$into" "$scratch/sources" | tail -1)
+install -m 0755 "$official/virtax-install-linux-x86_64" "$into/"
+
+python3 - "$official/manifest.json" "$into" "$version" "$cluster" "$applies" "$module" <<'PYTHON'
+import hashlib, json, os, sys
+official, into, version, cluster, applies, module = sys.argv[1:]
+m = json.load(open(official))
+m.update(version=version, cluster=cluster, applies=json.loads(applies), host_module_source=module)
+m["host_module_deb"] = next(f for f in os.listdir(into) if f.endswith("_all.deb"))
+m.pop("host_module_source_arm64", None)
+m["architectures"] = {"x86-64": m["architectures"]["x86-64"]}
+json.dump(m, open(os.path.join(into, "manifest.json"), "w"), indent=2)
+with open(os.path.join(into, "SHA256SUMS"), "w") as sums:
+    for name in sorted(os.listdir(into)):
+        if name != "SHA256SUMS":
+            sums.write(hashlib.sha256(open(os.path.join(into, name), "rb").read()).hexdigest() + "  " + name + "\n")
+PYTHON
+echo "$version" > "$out/releases/latest"
+say "done: $into"; ls -la "$into"

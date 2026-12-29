@@ -1,0 +1,950 @@
+From 710b7d454bef0260a30eec3d46c78b294a3429b0 Mon Sep 17 00:00:00 2001
+From: Marc Donovici <Marc-Dvci@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 02:37:54 +0100
+Subject: [PATCH 5/7] The cluster agrees what a machine borrows, by rules 13
+
+---
+ cluster/proto/virtax/cluster/changes.proto  |  14 +
+ cluster/proto/virtax/cluster/cluster.proto  |  17 ++
+ cluster/src/apply.rs                        |  31 ++
+ cluster/src/apply/architecture/gic_tests.rs |   2 +
+ cluster/src/apply/architecture/tests.rs     |   1 +
+ cluster/src/apply/borrowed.rs               | 115 ++++++++
+ cluster/src/apply/borrowed/tests.rs         | 295 ++++++++++++++++++++
+ cluster/src/apply/machines_tests.rs         |   1 +
+ cluster/src/apply/place.rs                  |   8 +
+ cluster/src/apply/switch.rs                 |   1 +
+ cluster/src/image_says/tests.rs             |   1 +
+ cluster/src/lib.rs                          |   2 +-
+ cluster/src/rules.rs                        |  15 +
+ cluster/src/state/derived.rs                |   5 +-
+ cluster/src/state/machines.rs               |  10 +-
+ cluster/tests/same_state.rs                 |   2 +
+ cluster/tests/same_state/generator.rs       |  25 ++
+ cluster/tests/same_state/reached.list       |   3 +
+ machine/proto/virtax/machine/model.proto    |   3 +
+ 19 files changed, 547 insertions(+), 4 deletions(-)
+ create mode 100644 cluster/src/apply/borrowed.rs
+ create mode 100644 cluster/src/apply/borrowed/tests.rs
+
+diff --git a/cluster/proto/virtax/cluster/changes.proto b/cluster/proto/virtax/cluster/changes.proto
+index 6807ed343..31bea28a3 100644
+--- a/cluster/proto/virtax/cluster/changes.proto
++++ b/cluster/proto/virtax/cluster/changes.proto
+@@ -295,6 +295,20 @@ message ResizeMachine {
+   optional uint64 memory = 3;
+ }
+ 
++// From rules 13: a running machine has `cpus` processors of the worker `from`
++// beside its own, until they are given back.
++message BorrowProcessors {
++  string machine = 1;
++  string from = 2;
++  uint32 cpus = 3;
++  bool unguarded = 4;
++}
++
++// From rules 13: the machine has its own processors alone again.
++message GiveBackProcessors {
++  string machine = 1;
++}
++
+ message PlugDevice {
+   string machine = 1;
+   NewDevice device = 2;
+diff --git a/cluster/proto/virtax/cluster/cluster.proto b/cluster/proto/virtax/cluster/cluster.proto
+index b63af3260..af464926d 100644
+--- a/cluster/proto/virtax/cluster/cluster.proto
++++ b/cluster/proto/virtax/cluster/cluster.proto
+@@ -220,6 +220,8 @@ message Change {
+     HasSaid has_said = 121;
+     Pin pin = 122;
+     PinnedSaid pinned_said = 123;
++    BorrowProcessors borrow_processors = 125;
++    GiveBackProcessors give_back_processors = 126;
+   }
+ }
+ 
+@@ -271,6 +273,21 @@ message Placed {
+   // From rules 8: what the machine needs of a worker, fixed when it was
+   // made; x86-64 when absent, as for every machine made before rules 8.
+   optional virtax.machine.Needs needs = 21;
++  // From rules 13: there for a machine made with room to borrow processors.
++  optional Borrows borrows = 22;
++}
++
++// The processors of another worker a machine may use beside its own.
++message Borrows {
++  // How many it has room for: fixed when it was made.
++  uint32 most = 1;
++  // How many it is to have while it runs, and of which worker: none while it
++  // is all on its own.
++  uint32 cpus = 2;
++  string from = 3;
++  // The machine is not kept safe from the loss of that worker: quicker where it
++  // writes much memory there, and gone when that worker is.
++  bool unguarded = 4;
+ }
+ 
+ // The last move or hibernation of a machine that was called off, why and
+diff --git a/cluster/src/apply.rs b/cluster/src/apply.rs
+index 8e98942e9..f28aa9c72 100644
+--- a/cluster/src/apply.rs
++++ b/cluster/src/apply.rs
+@@ -973,6 +973,14 @@ fn applied(state: &mut State, change: Change) -> Applied {
+         Change::MoveMachine(change) => move_machine(state, change),
+         Change::Switch(change) => switch::switch(state, change),
+         Change::ResizeMachine(change) => resize(state, change),
++        Change::BorrowProcessors(change) => match crate::rules::thirteenth(state) {
++            true => borrowed::borrow(state, change),
++            false => Err(unknown_below_thirteenth()),
++        },
++        Change::GiveBackProcessors(change) => match crate::rules::thirteenth(state) {
++            true => borrowed::give_back(state, &change.machine),
++            false => Err(unknown_below_thirteenth()),
++        },
+         Change::PlugDevice(change) => plug(state, change),
+         Change::UnplugDevice(change) => unplug(state, change),
+         Change::SetEgress(change) => egress(state, change),
+@@ -1302,6 +1310,9 @@ fn join(state: &mut State, change: proto::JoinNode) -> Applied {
+ fn membership(state: &mut State, node: &str, to: proto::Membership) -> Applied {
+     worker_at(state, node)?;
+     in_place(state, node, |member| member.set_membership(to));
++    if to == proto::Membership::Draining {
++        borrowed::nothing_more_of(state, node);
++    }
+     settle_drains(state);
+     Ok(Answer::of(worker_at(state, node)?))
+ }
+@@ -2226,6 +2237,12 @@ fn unknown_below_ninth() -> Refusal {
+     malformed("the change is empty")
+ }
+ 
++/// This build's refusal of a change of the thirteenth rules while the cluster
++/// applies older ones, as for the ninth.
++fn unknown_below_thirteenth() -> Refusal {
++    malformed("the change is empty")
++}
++
+ #[cfg(test)]
+ mod connected_below_tests;
+ 
+@@ -2314,6 +2331,7 @@ fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
+             return Err(control_runs_there(&back.machine, &to));
+         };
+         let from = arriving.from;
++        borrowed::none_of(machine, &from);
+         machine.on = Some(from.clone());
+         machine.moving = None;
+         let undone = (ninth && machine.called_off.is_none()).then(|| {
+@@ -3092,6 +3110,9 @@ struct Started {
+     /// From the eighth rules: the interrupt controller an oci machine was
+     /// said to have, outright.
+     interrupt_controller: Option<i32>,
++    /// From the thirteenth rules: how many processors an oci machine has room to
++    /// borrow.
++    borrows: u32,
+ }
+ 
+ const STEP: u64 = 128 << 20;
+@@ -3165,6 +3186,7 @@ fn started(state: &State, start: Option<model::Start>) -> Result<Started, Refusa
+                 from: None,
+                 architecture: None,
+                 interrupt_controller: oci.interrupt_controller,
++                borrows: oci.borrows.unwrap_or(0),
+             })
+         }
+         Some(model::start::From::Efi(efi)) => {
+@@ -3179,6 +3201,7 @@ fn started(state: &State, start: Option<model::Start>) -> Result<Started, Refusa
+                 from: None,
+                 architecture: efi.architecture,
+                 interrupt_controller: None,
++                borrows: 0,
+             })
+         }
+         Some(model::start::From::Point(from)) => {
+@@ -3204,6 +3227,7 @@ fn started(state: &State, start: Option<model::Start>) -> Result<Started, Refusa
+                 from: Some(point),
+                 architecture: None,
+                 interrupt_controller: None,
++                borrows: 0,
+             })
+         }
+         None => Err(malformed("what the machine starts from")),
+@@ -3494,6 +3518,7 @@ fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
+         made: change.made,
+         from: start.from.as_ref().map(|point| carrier(state, &point.id)),
+         needs,
++        borrows: borrowed::room(state, start.borrows),
+         ..Default::default()
+     };
+     described(&mut machine, by);
+@@ -3734,6 +3759,7 @@ fn disks_of(machine: &proto::Placed) -> Vec<String> {
+ fn placed(machine: &mut proto::Placed, placing: place::Placing) {
+     match placing {
+         place::Placing::On(on) => {
++            borrowed::none_of(machine, &on);
+             machine.on = Some(on);
+             machine.waiting = None;
+         }
+@@ -3943,6 +3969,7 @@ fn move_machine(state: &mut State, change: proto::MoveMachine) -> Applied {
+         Err(refusal) => return Err(refusal),
+     };
+     change_machine(state, &change.machine, |machine| {
++        borrowed::none_of(machine, &to);
+         machine.moving = Some(to);
+         machine.arriving = None;
+         machine.held_still_at_most = change.held_still_at_most;
+@@ -6089,6 +6116,7 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
+                 machine.gently = None;
+             }
+             if matches!(to, Phase::Running | Phase::Paused) && !transition.on.is_empty() {
++                borrowed::none_of(machine, &transition.on);
+                 machine.on = Some(transition.on.clone());
+             }
+             if matches!(to, Phase::Running | Phase::Paused | Phase::Stopped) {
+@@ -6209,6 +6237,7 @@ pub use place::{Short, short_of};
+ pub mod fabric;
+ 
+ pub mod architecture;
++mod borrowed;
+ pub mod pin;
+ 
+ #[cfg(test)]
+@@ -8179,6 +8208,7 @@ mod tests {
+                 made: None,
+                 start: Some(model::Start {
+                     from: Some(model::start::From::Oci(Box::new(model::FromOci {
++                        borrows: None,
+                         interrupt_controller: None,
+                         disk: String::from("d1"),
+                         size: Some(model::Size {
+@@ -8233,6 +8263,7 @@ mod tests {
+                 made: None,
+                 start: Some(model::Start {
+                     from: Some(model::start::From::Oci(Box::new(model::FromOci {
++                        borrows: None,
+                         interrupt_controller: None,
+                         disk: String::from("d1"),
+                         size: Some(model::Size {
+diff --git a/cluster/src/apply/architecture/gic_tests.rs b/cluster/src/apply/architecture/gic_tests.rs
+index b7ca4e1fd..61aa2be5a 100644
+--- a/cluster/src/apply/architecture/gic_tests.rs
++++ b/cluster/src/apply/architecture/gic_tests.rs
+@@ -47,6 +47,7 @@ fn made(
+             id: String::from(id),
+             start: Some(model::Start {
+                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
++                    borrows: None,
+                     interrupt_controller: controller,
+                     disk: String::from(disk),
+                     size,
+@@ -178,6 +179,7 @@ fn a_gicv2_machine_goes_only_where_a_gicv2_is_given_and_says_why_when_none_can_t
+             id: String::from("m-2"),
+             start: Some(model::Start {
+                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
++                    borrows: None,
+                     interrupt_controller: Some(V2),
+                     disk: String::from("dsk-2"),
+                     size: size(),
+diff --git a/cluster/src/apply/architecture/tests.rs b/cluster/src/apply/architecture/tests.rs
+index 06c9683d9..7b33f4d14 100644
+--- a/cluster/src/apply/architecture/tests.rs
++++ b/cluster/src/apply/architecture/tests.rs
+@@ -145,6 +145,7 @@ fn oci(state: &mut State, id: &str, disk: &str, on: &str) -> Outcome {
+             id: String::from(id),
+             start: Some(model::Start {
+                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
++                    borrows: None,
+                     interrupt_controller: None,
+                     disk: String::from(disk),
+                     size: size(),
+diff --git a/cluster/src/apply/borrowed.rs b/cluster/src/apply/borrowed.rs
+new file mode 100644
+index 000000000..38b6547a0
+--- /dev/null
++++ b/cluster/src/apply/borrowed.rs
+@@ -0,0 +1,115 @@
++//! From the thirteenth rules: the processors a machine borrows from another
++//! worker. The record says what the machine is to have while it runs; the worker
++//! it is on sees to it, again whenever the other worker went and came back, and a
++//! machine that stops, hibernates or moves borrows again once it runs.
++
++use virtax_machine::proto as model;
++
++use super::{Answer, Applied, change_machine, machine_at, not_arriving, place, running, settled};
++use crate::proto;
++use crate::state::{Machines, State};
++
++/// The room a machine is made with, none below the thirteenth rules.
++pub(super) fn room(state: &State, most: u32) -> Option<proto::Borrows> {
++    (most > 0 && crate::rules::thirteenth(state)).then(|| proto::Borrows {
++        most,
++        ..Default::default()
++    })
++}
++
++pub(super) fn borrow(state: &mut State, change: proto::BorrowProcessors) -> Applied {
++    let machine = machine_at(state, &change.machine)?;
++    let has = machine.borrows.clone().unwrap_or_default();
++    let asked = proto::Borrows {
++        most: has.most,
++        cpus: change.cpus,
++        from: change.from,
++        unguarded: change.unguarded,
++    };
++    if asked == has && asked.cpus > 0 {
++        return Ok(Answer::of(machine));
++    }
++    settled(state, &change.machine)?;
++    let machine = machine_at(state, &change.machine)?;
++    not_arriving(machine, true)?;
++    running(machine)?;
++    if asked.cpus == 0 || asked.cpus > asked.most {
++        let shape = machine.shape.clone().unwrap_or_default();
++        return Err(model::OverMost {
++            most: Some(model::Most {
++                cpus: has.most,
++                memory: shape.memory,
++            }),
++        }
++        .into());
++    }
++    if machine.on.as_deref() == Some(asked.from.as_str()) {
++        return Err(model::NoRoom {
++            why: Some(format!(
++                "the machine is on {} already: it borrows from another worker",
++                asked.from
++            )),
++            ..Default::default()
++        }
++        .into());
++    }
++    // Any of its memory may come to be there, a page at a time.
++    let need = place::Need {
++        cpus: asked.cpus,
++        reach: place::Reach::Anywhere,
++        ..place::Need::of_machine(state, machine)
++    };
++    place::check(state, &asked.from, need)?;
++    change_machine(state, &change.machine, |machine| {
++        machine.borrows = Some(asked);
++        Answer::of(&*machine)
++    })
++}
++
++pub(super) fn give_back(state: &mut State, id: &str) -> Applied {
++    change_machine(state, id, |machine| {
++        machine.borrows = machine.borrows.take().map(nothing);
++        Answer::of(&*machine)
++    })
++}
++
++/// The machine goes to `worker`, and borrows nothing of the worker it is on.
++pub(super) fn none_of(machine: &mut proto::Placed, worker: &str) {
++    if machine
++        .borrows
++        .as_ref()
++        .is_some_and(|borrows| borrows.from == worker)
++    {
++        machine.borrows = machine.borrows.take().map(nothing);
++    }
++}
++
++/// The worker is to have no machine's work: those that borrow of it give back what
++/// they borrowed.
++pub(super) fn nothing_more_of(state: &mut State, worker: &str) {
++    let borrowing: Vec<String> = state
++        .table::<Machines>()
++        .in_order()
++        .filter(|machine| {
++            machine
++                .borrows
++                .as_ref()
++                .is_some_and(|borrows| borrows.from == worker)
++        })
++        .map(|machine| machine.id.clone())
++        .collect();
++    for id in borrowing {
++        state.update::<Machines, _>(&id, |machine| none_of(machine, worker));
++    }
++}
++
++/// The room alone.
++fn nothing(borrows: proto::Borrows) -> proto::Borrows {
++    proto::Borrows {
++        most: borrows.most,
++        ..Default::default()
++    }
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/cluster/src/apply/borrowed/tests.rs b/cluster/src/apply/borrowed/tests.rs
+new file mode 100644
+index 000000000..7cc051b64
+--- /dev/null
++++ b/cluster/src/apply/borrowed/tests.rs
+@@ -0,0 +1,295 @@
++use prost::Message;
++
++use crate::apply::{Outcome, apply_to};
++use crate::proto::{self, change::Change, reported::Reported};
++use crate::state::State;
++use virtax_machine::proto::{self as model, Architecture, Has, Phase};
++
++fn at(rules: u32) -> State {
++    let mut state = State::from(proto::State {
++        rules,
++        ..Default::default()
++    });
++    for (name, cpus) in [("home", 8), ("lender", 8), ("small", 1)] {
++        done::<proto::Member>(tell(
++            &mut state,
++            Change::Join(proto::JoinNode {
++                name: name.into(),
++                at: format!("10.0.0.{}", name.len()),
++                kind: proto::NodeKind::Worker as i32,
++                applies: Some(crate::APPLIES),
++                has: Some(Has {
++                    architecture: Architecture::X8664 as i32,
++                    interrupt_controllers: Vec::new(),
++                }),
++            }),
++        ));
++        tell(
++            &mut state,
++            Change::Capacity(proto::Capacity {
++                node: name.into(),
++                cpus,
++                memory_total: 16 << 30,
++                ..Default::default()
++            }),
++        );
++    }
++    done::<model::Disk>(tell(
++        &mut state,
++        Change::CreateDisk(proto::CreateDisk {
++            id: "dsk_1".into(),
++            size: 1 << 30,
++            live: "dsk_1-live".into(),
++            base: "dsk_1-base".into(),
++            ..Default::default()
++        }),
++    ));
++    tell(
++        &mut state,
++        Change::Reported(proto::Reported {
++            reported: Some(Reported::Ready(proto::ReadyDisk {
++                disk: "dsk_1".into(),
++                ..Default::default()
++            })),
++            ..Default::default()
++        }),
++    );
++    state
++}
++
++fn tell(state: &mut State, change: Change) -> Outcome {
++    apply_to(
++        state,
++        proto::Change {
++            change: Some(change),
++        },
++    )
++}
++
++fn done<M: Message + Default>(outcome: Outcome) -> M {
++    match outcome {
++        Outcome::Done(answer) => answer.decode().expect("the answer reads"),
++        Outcome::Refused(refusal) => panic!("refused: {refusal:?}"),
++    }
++}
++
++fn refused(outcome: Outcome) -> String {
++    match outcome {
++        Outcome::Refused(refusal) => refusal.detail_type,
++        Outcome::Done(answer) => panic!("done: {answer:?}"),
++    }
++}
++
++/// A machine on `home` with room to borrow `most`, which runs.
++fn runs(state: &mut State, most: u32) -> proto::Placed {
++    let made: proto::Placed = done(tell(
++        state,
++        Change::CreateMachine(proto::CreateMachine {
++            id: "mch_1".into(),
++            on: "home".into(),
++            start: Some(model::Start {
++                from: Some(model::start::From::Oci(Box::new(model::FromOci {
++                    disk: "dsk_1".into(),
++                    size: Some(model::Size {
++                        cpus: 2,
++                        memory: 1 << 30,
++                        most: None,
++                    }),
++                    inside: Some(model::Inside {
++                        run: Some(model::Run {
++                            command: vec!["/work".into()],
++                            ..Default::default()
++                        }),
++                        ..Default::default()
++                    }),
++                    interrupt_controller: None,
++                    borrows: Some(most),
++                }))),
++            }),
++            ..Default::default()
++        }),
++    ));
++    tell(
++        state,
++        Change::Reported(proto::Reported {
++            reported: Some(Reported::Transition(proto::Transition {
++                machine: "mch_1".into(),
++                to: Phase::Running as i32,
++                on: "home".into(),
++            })),
++            ..Default::default()
++        }),
++    );
++    made
++}
++
++fn borrow(state: &mut State, from: &str, cpus: u32) -> Outcome {
++    tell(
++        state,
++        Change::BorrowProcessors(proto::BorrowProcessors {
++            machine: "mch_1".into(),
++            from: from.into(),
++            cpus,
++            unguarded: false,
++        }),
++    )
++}
++
++fn has(placed: &proto::Placed) -> (u32, u32, &str) {
++    let borrows = placed.borrows.as_ref().expect("room to borrow");
++    (borrows.most, borrows.cpus, &borrows.from)
++}
++
++#[test]
++fn a_machine_borrows_what_it_has_room_for_and_gives_it_back() {
++    let mut state = at(crate::rules::THIRTEENTH);
++    assert_eq!(has(&runs(&mut state, 4)), (4, 0, ""));
++    let placed: proto::Placed = done(borrow(&mut state, "lender", 4));
++    assert_eq!(has(&placed), (4, 4, "lender"));
++    // Asked again it is as it was.
++    let placed: proto::Placed = done(borrow(&mut state, "lender", 4));
++    assert_eq!(has(&placed), (4, 4, "lender"));
++    let placed: proto::Placed = done(tell(
++        &mut state,
++        Change::GiveBackProcessors(proto::GiveBackProcessors {
++            machine: "mch_1".into(),
++        }),
++    ));
++    assert_eq!(has(&placed), (4, 0, ""));
++}
++
++#[test]
++fn it_borrows_no_more_than_that_and_of_no_worker_that_cannot_lend() {
++    let mut state = at(crate::rules::THIRTEENTH);
++    runs(&mut state, 4);
++    assert_eq!(
++        refused(borrow(&mut state, "lender", 5)),
++        "virtax.machine.OverMost"
++    );
++    assert_eq!(
++        refused(borrow(&mut state, "lender", 0)),
++        "virtax.machine.OverMost"
++    );
++    assert_eq!(
++        refused(borrow(&mut state, "home", 2)),
++        "virtax.machine.NoRoom"
++    );
++    refused(borrow(&mut state, "nobody", 2));
++}
++
++#[test]
++fn a_machine_made_without_room_borrows_nothing() {
++    let mut state = at(crate::rules::THIRTEENTH);
++    assert_eq!(runs(&mut state, 0).borrows, None);
++    assert_eq!(
++        refused(borrow(&mut state, "lender", 1)),
++        "virtax.machine.OverMost"
++    );
++}
++
++#[test]
++fn a_machine_that_moves_to_its_lender_borrows_of_it_no_more() {
++    let mut state = at(crate::rules::THIRTEENTH);
++    runs(&mut state, 4);
++    done::<proto::Placed>(borrow(&mut state, "lender", 2));
++    let placed: proto::Placed = done(tell(
++        &mut state,
++        Change::MoveMachine(proto::MoveMachine {
++            machine: "mch_1".into(),
++            to: "lender".into(),
++            ..Default::default()
++        }),
++    ));
++    assert_eq!(has(&placed), (4, 0, ""));
++}
++
++#[test]
++fn a_machine_that_wakes_on_its_lender_borrows_of_it_no_more() {
++    let mut state = at(crate::rules::THIRTEENTH);
++    runs(&mut state, 4);
++    done::<proto::Placed>(borrow(&mut state, "lender", 2));
++    done::<proto::Wanted>(tell(
++        &mut state,
++        Change::HibernateMachine(proto::HibernateMachine {
++            machine: "mch_1".into(),
++        }),
++    ));
++    tell(
++        &mut state,
++        Change::Reported(proto::Reported {
++            reported: Some(Reported::Transition(proto::Transition {
++                machine: "mch_1".into(),
++                to: Phase::Hibernated as i32,
++                on: "home".into(),
++            })),
++            ..Default::default()
++        }),
++    );
++    // It wakes elsewhere once the worker it was on has let go of its disk.
++    tell(
++        &mut state,
++        Change::Reported(proto::Reported {
++            reported: Some(Reported::Dropped(proto::reported::Dropped {
++                node: "home".into(),
++                volumes: vec!["dsk_1".into()],
++            })),
++            ..Default::default()
++        }),
++    );
++    done::<proto::Wanted>(tell(
++        &mut state,
++        Change::WakeMachine(proto::WakeMachine {
++            machine: "mch_1".into(),
++            on: "lender".into(),
++        }),
++    ));
++    let machine = crate::apply::machine_at(&state, "mch_1").expect("it is there");
++    assert_eq!(machine.on.as_deref(), Some("lender"));
++    assert_eq!(has(machine), (4, 0, ""));
++}
++
++#[test]
++fn what_it_borrows_is_room_the_lender_has_given() {
++    use crate::apply::place::{given_to, given_to_walked};
++    let mut state = at(crate::rules::THIRTEENTH);
++    runs(&mut state, 4);
++    let given = |state: &State| {
++        let given = given_to(state, "lender");
++        assert_eq!(given, given_to_walked(state, "lender"));
++        given
++    };
++    assert_eq!(given(&state), 0);
++    done::<proto::Placed>(borrow(&mut state, "lender", 2));
++    assert_eq!(given(&state), 1 << 30);
++    done::<proto::Placed>(tell(
++        &mut state,
++        Change::GiveBackProcessors(proto::GiveBackProcessors {
++            machine: "mch_1".into(),
++        }),
++    ));
++    assert_eq!(given(&state), 0);
++}
++
++#[test]
++fn a_worker_that_drains_lends_nothing_more() {
++    let mut state = at(crate::rules::THIRTEENTH);
++    runs(&mut state, 4);
++    done::<proto::Placed>(borrow(&mut state, "lender", 2));
++    let drained: proto::Member = done(tell(
++        &mut state,
++        Change::Drain(proto::DrainNode {
++            node: "lender".into(),
++        }),
++    ));
++    assert_eq!(drained.membership(), proto::Membership::Drained);
++    let machine = crate::apply::machine_at(&state, "mch_1").expect("it is there");
++    assert_eq!(has(machine), (4, 0, ""));
++    refused(borrow(&mut state, "lender", 2));
++}
++
++#[test]
++fn below_the_thirteenth_rules_there_is_no_room_and_no_borrowing() {
++    let mut state = at(crate::rules::TWELFTH);
++    assert_eq!(runs(&mut state, 4).borrows, None);
++    refused(borrow(&mut state, "lender", 1));
++}
+diff --git a/cluster/src/apply/machines_tests.rs b/cluster/src/apply/machines_tests.rs
+index 40fbe0d5b..00895a5be 100644
+--- a/cluster/src/apply/machines_tests.rs
++++ b/cluster/src/apply/machines_tests.rs
+@@ -528,6 +528,7 @@ fn a_change_that_writes_a_machine_in_place_answers_the_machine_as_it_wrote_it()
+             made: None,
+             start: Some(model::Start {
+                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
++                    borrows: None,
+                     interrupt_controller: None,
+                     disk: String::from("mch_o-disk"),
+                     size: Some(size()),
+diff --git a/cluster/src/apply/place.rs b/cluster/src/apply/place.rs
+index 1c98522b7..fcdae1607 100644
+--- a/cluster/src/apply/place.rs
++++ b/cluster/src/apply/place.rs
+@@ -152,7 +152,15 @@ pub fn given_to_walked(state: &State, worker: &str) -> u64 {
+     let moving = machines
+         .on::<MachineMoving>(&named)
+         .filter(|machine| machine.on.as_deref() != Some(worker));
++    let borrowing = machines.in_order().filter(|machine| {
++        machine.wanted() == Phase::Running
++            && machine
++                .borrows
++                .as_ref()
++                .is_some_and(|borrows| borrows.cpus > 0 && borrows.from == worker)
++    });
+     on.chain(moving)
++        .chain(borrowing)
+         .filter_map(|machine| machine.shape.as_ref())
+         .map(|shape| shape.memory)
+         .fold(0, u64::saturating_add)
+diff --git a/cluster/src/apply/switch.rs b/cluster/src/apply/switch.rs
+index 3ce5322b1..e49019cf8 100644
+--- a/cluster/src/apply/switch.rs
++++ b/cluster/src/apply/switch.rs
+@@ -100,6 +100,7 @@ pub fn switch(state: &mut State, switch: proto::Switch) -> Applied {
+     machine_at(state, &switch.machine)?;
+     expected(state, &switch).map_err(|why| refused(&switch.machine, why))?;
+     let (carried, answer) = super::change_machine(state, &switch.machine, |machine| {
++        super::borrowed::none_of(machine, &switch.to);
+         machine.on = Some(switch.to.clone());
+         machine.moving = None;
+         machine.arriving = Some(proto::Arriving {
+diff --git a/cluster/src/image_says/tests.rs b/cluster/src/image_says/tests.rs
+index ddaaf2af1..81d791f07 100644
+--- a/cluster/src/image_says/tests.rs
++++ b/cluster/src/image_says/tests.rs
+@@ -135,6 +135,7 @@ fn a_machine_of_the_disk(state: &mut State) -> Outcome {
+             made: None,
+             start: Some(model::Start {
+                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
++                    borrows: None,
+                     interrupt_controller: None,
+                     disk: String::from("d1"),
+                     size: Some(model::Size {
+diff --git a/cluster/src/lib.rs b/cluster/src/lib.rs
+index 3ff3d8cce..c749e5dab 100644
+--- a/cluster/src/lib.rs
++++ b/cluster/src/lib.rs
+@@ -1,7 +1,7 @@
+ pub const BUILD: &str = env!("VIRTAX_CLUSTER_BUILD");
+ 
+ /// The rules this build can apply changes by, oldest to newest.
+-pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 12 };
++pub const APPLIES: proto::Applies = proto::Applies { from: 5, to: 13 };
+ 
+ /// The rules `state` names; a state from before there were numbered rules
+ /// names none, and is at the first.
+diff --git a/cluster/src/rules.rs b/cluster/src/rules.rs
+index c90fd9a16..48eea1c91 100644
+--- a/cluster/src/rules.rs
++++ b/cluster/src/rules.rs
+@@ -155,6 +155,21 @@ pub fn twelfth_number(rules: u32) -> bool {
+     rules >= TWELFTH
+ }
+ 
++/// The number of the thirteenth rules: a machine made with room for them has
++/// processors of another worker beside its own, for as long as is asked.
++/// The raise to them changes nothing.
++pub const THIRTEENTH: u32 = 13;
++
++/// Whether `state` applies changes by the thirteenth rules or newer.
++pub fn thirteenth(state: &crate::state::State) -> bool {
++    thirteenth_number(crate::rules_of(state))
++}
++
++/// [`thirteenth`] for a number of rules that no state holds yet.
++pub fn thirteenth_number(rules: u32) -> bool {
++    rules >= THIRTEENTH
++}
++
+ /// Whether a node whose build said `applies` can apply `rules`: one that
+ /// said nothing cannot.
+ pub fn can(applies: Option<Applies>, rules: u32) -> bool {
+diff --git a/cluster/src/state/derived.rs b/cluster/src/state/derived.rs
+index f18f91630..e7c41a8df 100644
+--- a/cluster/src/state/derived.rs
++++ b/cluster/src/state/derived.rs
+@@ -447,7 +447,8 @@ pub struct Derived {
+     /// What was taken of points that have no row of their own.
+     pub(super) unpointed: Unpointed,
+     /// The memory given to each worker, by name: by the machines on it
+-    /// wanted running or paused, and by those moving to it. Fed by the
++    /// wanted running or paused, by those moving to it, and by those that run
++    /// and borrow its processors. Fed by the
+     /// machines table; what placement asks of a worker's room.
+     pub(super) given: Summed<String>,
+     /// Accounts by directory, fed by the accounts table: the hook's own
+@@ -585,7 +586,7 @@ impl super::Touched {
+ 
+ impl Derived {
+     /// The memory given to `worker` by the machines on it wanted running or
+-    /// paused and by those moving to it.
++    /// paused, by those moving to it and by those that run and borrow of it.
+     pub fn given(&self, worker: &str) -> u64 {
+         self.given.sum(&worker.to_owned())
+     }
+diff --git a/cluster/src/state/machines.rs b/cluster/src/state/machines.rs
+index fa2b02f5e..0b6433bac 100644
+--- a/cluster/src/state/machines.rs
++++ b/cluster/src/state/machines.rs
+@@ -28,7 +28,9 @@ impl Kind for Machines {
+ }
+ 
+ /// The workers a machine is given memory on and how much: the one it is on
+-/// while wanted running or paused, and the one it moves to.
++/// while wanted running or paused, the one it moves to, and from the thirteenth
++/// rules the one it borrows processors of while wanted running, where any of its
++/// memory may come to be.
+ pub(super) fn given(machine: &proto::Placed) -> impl Iterator<Item = (String, u64)> {
+     let memory = machine.shape.as_ref().map_or(0, |shape| shape.memory);
+     let on = machine
+@@ -39,8 +41,14 @@ pub(super) fn given(machine: &proto::Placed) -> impl Iterator<Item = (String, u6
+         .moving
+         .clone()
+         .filter(|moving| on.as_ref() != Some(moving));
++    let lender = machine
++        .borrows
++        .as_ref()
++        .filter(|borrows| borrows.cpus > 0 && machine.wanted() == Phase::Running)
++        .map(|borrows| borrows.from.clone());
+     on.into_iter()
+         .chain(moving)
++        .chain(lender)
+         .map(move |worker| (worker, memory))
+ }
+ 
+diff --git a/cluster/tests/same_state.rs b/cluster/tests/same_state.rs
+index 02162e553..d269cc437 100644
+--- a/cluster/tests/same_state.rs
++++ b/cluster/tests/same_state.rs
+@@ -85,6 +85,8 @@ const NEVER_TAKEN_AT_FIVE: &[&str] = &[
+     "virtax.cluster.Reported.reported=reached",
+     "virtax.cluster.Reported.reported=lost",
+     "virtax.cluster.Reported.reported=found",
++    "virtax.cluster.Change.change=borrow_processors",
++    "virtax.cluster.Change.change=give_back_processors",
+     "virtax.cluster.Change.change=bring_back",
+     "virtax.cluster.Change.change=raise_rules",
+     "virtax.cluster.Change.change=identify",
+diff --git a/cluster/tests/same_state/generator.rs b/cluster/tests/same_state/generator.rs
+index 144eae43b..da79fb24a 100644
+--- a/cluster/tests/same_state/generator.rs
++++ b/cluster/tests/same_state/generator.rs
+@@ -335,6 +335,7 @@ impl Log {
+                 size,
+             }),
+             false => model::start::From::Oci(Box::new(model::FromOci {
++                borrows: None,
+                 interrupt_controller: None,
+                 disk: disk.clone(),
+                 size,
+@@ -2509,6 +2510,7 @@ impl Log {
+         }
+         let oci = |disk: &str| {
+             model::start::From::Oci(Box::new(model::FromOci {
++                borrows: None,
+                 interrupt_controller: None,
+                 disk: String::from(disk),
+                 size: Some(model::Size {
+@@ -2581,6 +2583,7 @@ impl Log {
+         self.push(C::HasSaid(says(vec![v3, v2])));
+         let oci = |disk: &str, cpus: u32, controller: Option<i32>| {
+             model::start::From::Oci(Box::new(model::FromOci {
++                borrows: None,
+                 interrupt_controller: controller,
+                 disk: String::from(disk),
+                 size: Some(model::Size {
+@@ -3466,6 +3469,7 @@ impl Log {
+             made: None,
+             start: Some(model::Start {
+                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
++                    borrows: None,
+                     interrupt_controller: None,
+                     disk: String::from(disk),
+                     size: Some(growable_size()),
+@@ -3930,6 +3934,7 @@ impl Log {
+             made: None,
+             start: Some(model::Start {
+                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
++                    borrows: virtax_cluster::rules::thirteenth_number(self.rules).then_some(2),
+                     interrupt_controller: None,
+                     disk: disk.clone(),
+                     size: Some(growable_size()),
+@@ -4008,6 +4013,26 @@ impl Log {
+             cpus: Some(9),
+             memory: None,
+         }));
++        // From the thirteenth rules the machine borrows processors of another
++        // worker, one more than it has room for not, and gives them back.
++        if virtax_cluster::rules::thirteenth_number(self.rules) {
++            let lender = WORKERS
++                .iter()
++                .find(|worker| **worker != on)
++                .map_or_else(String::new, |worker| String::from(*worker));
++            self.room_on(&lender);
++            for cpus in [2, 3] {
++                self.push(C::BorrowProcessors(proto::BorrowProcessors {
++                    machine: m(),
++                    from: lender.clone(),
++                    cpus,
++                    unguarded: round % 2 == 1,
++                }));
++            }
++            for machine in [m(), String::from("nobody")] {
++                self.push(C::GiveBackProcessors(proto::GiveBackProcessors { machine }));
++            }
++        }
+         self.push(C::PauseMachine(proto::PauseMachine { machine: m() }));
+         self.transition(machine, model::Phase::Paused, on);
+         self.push(C::ResumeMachine(proto::ResumeMachine { machine: m() }));
+diff --git a/cluster/tests/same_state/reached.list b/cluster/tests/same_state/reached.list
+index aa137f625..3a31225b3 100644
+--- a/cluster/tests/same_state/reached.list
++++ b/cluster/tests/same_state/reached.list
+@@ -19,6 +19,8 @@ virtax.cluster.ApprovedPairing
+ virtax.cluster.Arriving
+ virtax.cluster.AuthorizeSshKey
+ virtax.cluster.BeginSignIn
++virtax.cluster.BorrowProcessors
++virtax.cluster.Borrows
+ virtax.cluster.BringBack
+ virtax.cluster.Built
+ virtax.cluster.CalledOff
+@@ -62,6 +64,7 @@ virtax.cluster.FoundHealth
+ virtax.cluster.Gateway
+ virtax.cluster.Gateway.HostKey
+ virtax.cluster.Gateway.LabelsEntry
++virtax.cluster.GiveBackProcessors
+ virtax.cluster.GivenCertificate
+ virtax.cluster.GrowDisk
+ virtax.cluster.HasSaid
+diff --git a/machine/proto/virtax/machine/model.proto b/machine/proto/virtax/machine/model.proto
+index 1d046db69..45f1e5004 100644
+--- a/machine/proto/virtax/machine/model.proto
++++ b/machine/proto/virtax/machine/model.proto
+@@ -408,6 +408,9 @@ message FromOci {
+   // outright; when not said, gic-v3 where an arm64 worker of the cluster
+   // gives one, gic-v2 where none does.
+   optional InterruptController interrupt_controller = 4;
++  // From rules 13, for an x86-64 machine: how many processors it has room to
++  // borrow from another worker, beside its own; none when not said.
++  optional uint32 borrows = 5;
+ }
+ 
+ message FromEfi {

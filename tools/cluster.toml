@@ -1,0 +1,47 @@
+# Two servers, one of them the control node too, for a release served at worker-1.
+[release]
+url = "http://10.77.0.1:8099"
+version = "latest"
+
+[cluster]
+name_servers = ["1.1.1.1", "8.8.8.8"]
+addresses = "10.128.0.0/16"
+raise_after = 0
+
+[cluster.worker]
+outside = "eth0"
+overcommit = 2.0
+
+[cluster.worker.storage]
+local = "/var/lib/virtax/storage"
+
+[cluster.worker.storage.target]
+paths = ["10.77.0.1:4420"]
+subsystem = "nqn.2026-12.dev.straddle:pool"
+
+[cluster.worker.storage.pools.pool-1]
+nguid = "6f1d0c2e-5a53-4c1b-9d0e-57ad00d1e001"
+
+[[control]]
+name = "control"
+ssh = "straddle@10.77.0.1"
+at = "10.77.0.10"
+api_listen = "10.77.0.1:7400"
+
+[[worker]]
+name = "worker-1"
+ssh = "straddle@10.77.0.1"
+at = "10.77.0.1"
+spare = 1
+[worker.storage.target]
+host_nqn = "nqn.2026-12.dev.straddle:worker-1"
+host_id = "6f1d0c2e-5a53-4c1b-9d0e-57ad00d1e011"
+
+[[worker]]
+name = "worker-2"
+ssh = "straddle@10.77.0.2"
+at = "10.77.0.2"
+spare = 1
+[worker.storage.target]
+host_nqn = "nqn.2026-12.dev.straddle:worker-2"
+host_id = "6f1d0c2e-5a53-4c1b-9d0e-57ad00d1e012"

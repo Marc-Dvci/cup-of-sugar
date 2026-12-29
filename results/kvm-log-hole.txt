@@ -1,0 +1,33 @@
+19:04:56 pacing 8, 110 s: 0: 514301 pages the lender holds, 0 differ
+[  131.675679] rcu: INFO: rcu_preempt detected stalls on CPUs/tasks:
+[  165.186098] rcu: INFO: rcu_preempt detected stalls on CPUs/tasks:
+19:07:17 pacing 8, 110 s: 0: 662579 pages the lender holds, 55225 differ
+c24be gpa 1024be000: home 8e63650e state 8, away 6e5ba656 state 1102 changed open, copied in 2877
+c41d1 gpa 1041d1000: home 3abaca8b state 8, away 8b07ed87 state 1102 changed open, copied in 1744
+c5400 gpa 105400000: home 2ae86f0f state 8, away 1c007007 state 1102 changed open, copied in 1684
+c5401 gpa 105401000: home 2d057ae7 state 8, away ab63fe23 state 1102 changed open, copied in 1684
+c5402 gpa 105402000: home cfe212e2 state 8, away c27661df state 1102 changed open, copied in 1684
+c5403 gpa 105403000: home d649be1b state 8, away 5509a29f state 1102 changed open, copied in 1684
+c5404 gpa 105404000: home 5cc027a7 state 8, away f222b2b3 state 1102 changed open, copied in 1684
+c5405 gpa 105405000: home e8c81a83 state 8, away 70f50ae2 state 1102 changed open, copied in 1684
+c5406 gpa 105406000: home 9bcc55f state 8, away e45106d7 state 1102 changed open, copied in 1684
+c5407 gpa 105407000: home 5a4d3efe state 8, away e866dcae state 1102 changed open, copied in 1684
+c5408 gpa 105408000: home f6af5326 state 8, away c82fb10e state 1102 changed open, copied in 1684
+c5409 gpa 105409000: home a53ec4ef state 8, away 3f18f37f state 1102 changed open, copied in 1684
+no answer
+19:09:11 pacing 8, 110 s: 0: 4505 pages the lender holds, 0 differ
+  machine: mch_a2de6a334edfe8b81f12
+19:11:15 pacing 0, 110 s: 0: 842176 pages the lender holds, 63925 differ
+c2dfd gpa 102dfd000: home 7757cb0b state 8, away 9a580da2 state 1102 changed open, copied in 9559
+c2e76 gpa 102e76000: home 6b22fd1a state 8, away a50ae04b state 1102 changed open, copied in 9554
+c2f55 gpa 102f55000: home 6b39a783 state 8, away 54dd5fe7 state 1102 changed open, copied in 9566
+c2f65 gpa 102f65000: home 1d525117 state 8, away 7eea68ff state 1102 changed open, copied in 9727
+c9c78 gpa 109c78000: home 577cba4a state 8, away 4648e13f state 1102 changed open, copied in 9706
+ca443 gpa 10a443000: home d394ce17 state 8, away a5ae699b state 1102 changed open, copied in 9554
+ca446 gpa 10a446000: home 6cafcdf2 state 8, away 916b3512 state 1102 changed open, copied in 9554
+ca453 gpa 10a453000: home 99e51017 state 8, away 3e5bd3af state 1102 changed open, copied in 9554
+cbc65 gpa 10bc65000: home 67ea9cbe state 8, away 204f5b1a state 1102 changed open, copied in 9706
+ccaf9 gpa 10caf9000: home 50508ee2 state 8, away a63ef0b2 state 1102 changed open, copied in 9669
+d3077 gpa 113077000: home 23da9c06 state 8, away 35fdc0ff state 1102 changed open, copied in 9730
+daf3d gpa 11af3d000: home 852aaff state 8, away a2abed1e state 1102 changed open, copied in 9706
+no answer

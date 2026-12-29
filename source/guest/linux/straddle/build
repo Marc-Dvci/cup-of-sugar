@@ -1,0 +1,37 @@
+#!/bin/bash
+# Builds the kernel of a machine that may run on two servers at once: virtax's own guest kernel, the same source and
+# configuration, with linux-<version>.patch and the options below. It lies beside virtax's own as bzImage-straddle, and
+# only a machine made with room to borrow processors boots it.
+#   guest/linux/straddle/build DIRECTORY
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+version=$(sed -n 's/^version=//p' "$here/../build")
+sha256=$(sed -n 's/^sha256=//p' "$here/../build")
+mkdir -p "$1"
+cd "$1"
+archive=linux-$version.tar.xz source=linux-$version-straddle
+if ! echo "$sha256  $archive" | sha256sum --check --status 2>/dev/null; then
+    curl -fsSL --retry 3 -o "$archive" "https://cdn.kernel.org/pub/linux/kernel/v6.x/$archive"
+    echo "$sha256  $archive" | sha256sum --check --quiet
+fi
+if [ "$(cat "$source/.patched" 2>/dev/null)" != "$(sha256sum <"$here/linux-$version.patch")" ]; then
+    rm -rf "$source"
+    mkdir "$source"
+    tar -xJf "$archive" -C "$source" --strip-components=1
+    patch -d "$source" -p1 --quiet <"$here/linux-$version.patch"
+    sha256sum <"$here/linux-$version.patch" >"$source/.patched"
+fi
+cd "$source"
+cp "$here/../configs/$version/x86-64.config" .config
+# X86_WALK_ALIAS: the page tables have a second address, for the processor's walker. NO_HZ_FULL and RCU_NOCB_CPU: a
+# borrowed processor that runs one task is left alone. HZ_100: each tick writes a page both servers have. Large pages:
+# fewer page tables, which the processors of both servers walk.
+./scripts/config -e X86_WALK_ALIAS -d HZ_1000 -e HZ_100 -d NO_HZ_IDLE -e NO_HZ_FULL -e RCU_NOCB_CPU \
+    -e TRANSPARENT_HUGEPAGE -e TRANSPARENT_HUGEPAGE_ALWAYS -d TRANSPARENT_HUGEPAGE_MADVISE
+make olddefconfig >/dev/null
+for option in X86_WALK_ALIAS HZ_100 NO_HZ_FULL RCU_NOCB_CPU TRANSPARENT_HUGEPAGE_ALWAYS; do
+    grep -q "^CONFIG_$option=y" .config || { echo "guest/linux/straddle: the kernel takes no CONFIG_$option" >&2; exit 1; }
+done
+make -j"$(nproc)" bzImage >build.log 2>&1 || { grep -E "error|Error" build.log | head >&2; exit 1; }
+cp arch/x86/boot/bzImage ../bzImage-straddle
+echo "$1/bzImage-straddle"

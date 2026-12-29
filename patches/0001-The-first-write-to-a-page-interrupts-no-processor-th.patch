@@ -1,0 +1,110 @@
+From 54a212fffa4902eb8e9772b3e7cab238070a8ec8 Mon Sep 17 00:00:00 2001
+From: Marc Donovici <Marc-Dvci@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 02:37:54 +0100
+Subject: [PATCH 1/7] The first write to a page interrupts no processor that
+ never had it mapped
+
+---
+ worker/kernel/zig/Region.zig | 22 +++++++++++++++++++++-
+ worker/kernel/zig/fault.zig  | 11 ++++++-----
+ 2 files changed, 27 insertions(+), 6 deletions(-)
+
+diff --git a/worker/kernel/zig/Region.zig b/worker/kernel/zig/Region.zig
+index 4cc686604..3a29e57ae 100644
+--- a/worker/kernel/zig/Region.zig
++++ b/worker/kernel/zig/Region.zig
+@@ -14,6 +14,12 @@ pages: u64,
+ chain: *Chain,
+ written: [*]u64,
+ writable: [*]u64,
++/// Whether anything was mapped where the page is since it was last unmapped there:
++/// under the page's bucket. A page put in another's place asks this, and not whether the
++/// other is mapped at all: the zero page always is somewhere, and so is one that many
++/// machines have in common, and to unmap here what is not mapped here interrupts every
++/// processor of the machine for nothing.
++mapped: [*]u64,
+ words: u64,
+ table: *kernel.Buckets,
+ memory: ?*Memory,
+@@ -52,7 +58,7 @@ pub fn create(under: []const *Layer, name: abi.Name, pages: u64) error{OutOfMemo
+     const words = (pages + 63) / 64;
+     const chain = kernel.heap.make(Chain) orelse return error.OutOfMemory;
+     errdefer kernel.heap.free(chain);
+-    const written = kernel.heap.words(2 * words) orelse return error.OutOfMemory;
++    const written = kernel.heap.words(3 * words) orelse return error.OutOfMemory;
+     errdefer kernel.heap.free(written);
+     const table = kernel.lock.newBuckets(buckets) orelse return error.OutOfMemory;
+     errdefer kernel.lock.freeBuckets(table);
+@@ -72,6 +78,7 @@ pub fn create(under: []const *Layer, name: abi.Name, pages: u64) error{OutOfMemo
+         .chain = chain,
+         .written = written,
+         .writable = written + words,
++        .mapped = written + 2 * words,
+         .words = words,
+         .table = table,
+         .memory = null,
+@@ -125,6 +132,19 @@ pub fn describe(region: *const Region, into: *abi.Region) void {
+ /// unmapped before the processors are told to let go of it.
+ pub fn zap(region: *const Region, first: u64, count: u64) void {
+     if (region.memory) |memory| kernel.inode.zap(memory.inode, region.firstPage() + first, count);
++    // What is of several buckets keeps its marks: they only say that something may be mapped.
++    if (count == 0 or first / 64 != (first + count - 1) / 64) return;
++    region.mapped[first / 64] &= ~(@as(u64, std.math.maxInt(u64)) >> @intCast(64 - count) << @intCast(first % 64));
++}
++
++/// A page is about to be mapped. Under its bucket.
++pub fn markMapped(region: *const Region, index: u64) void {
++    region.mapped[index / 64] |= @as(u64, 1) << @intCast(index % 64);
++}
++
++/// Whether anything may be mapped where the page is. Under its bucket.
++pub fn isMappedHere(region: *const Region, index: u64) bool {
++    return region.mapped[index / 64] >> @intCast(index % 64) & 1 != 0;
+ }
+ 
+ /// Held while pages are laid into the region without the module's lock: a
+diff --git a/worker/kernel/zig/fault.zig b/worker/kernel/zig/fault.zig
+index e0f745a03..ba60d234c 100644
+--- a/worker/kernel/zig/fault.zig
++++ b/worker/kernel/zig/fault.zig
+@@ -16,8 +16,8 @@ const Copying = struct {
+     current: ?*kernel.Page,
+     zapped: bool = false,
+ 
+-    pub fn before(copying: *Copying, original: *kernel.Page) void {
+-        if (copying.current == null and !kernel.page.isMapped(original)) return;
++    pub fn before(copying: *Copying, _: *kernel.Page) void {
++        if (copying.current == null and !copying.region.isMappedHere(copying.index)) return;
+         copying.region.zap(copying.index, 1);
+         copying.zapped = true;
+     }
+@@ -27,6 +27,7 @@ fn served(region: *Region, index: u64, fault: *kernel.VmFault, write: bool, curr
+     const chain = @atomicLoad(*Chain, &region.chain, .acquire);
+     if (!write) {
+         const page = (try chain.below(index, chain.depth)) orelse kernel.page.zero();
++        region.markMapped(index);
+         return kernel.page.insert(fault, page, false);
+     }
+     var copying = Copying{ .region = region, .index = index, .current = current };
+@@ -35,11 +36,10 @@ fn served(region: *Region, index: u64, fault: *kernel.VmFault, write: bool, curr
+     region.markWritten(index);
+     const stale = !copying.zapped and if (current) |mapped|
+         mapped != own.page
+-    else if (own.displaced) |displaced|
+-        kernel.page.isMapped(displaced)
+     else
+-        false;
++        own.displaced != null and region.isMappedHere(index);
+     if (stale) region.zap(index, 1);
++    region.markMapped(index);
+     return kernel.page.insert(fault, own.page, true);
+ }
+ 
+@@ -104,6 +104,7 @@ fn around(memory: *Memory, region: *Region, offset: u64, index: u64, fault: *ker
+         var located: u64 = 0;
+         if (memory.locate(near, &located) != region or located != at) continue;
+         const page = resident(chain, at) orelse continue;
++        region.markMapped(at);
+         _ = kernel.page.insertNear(fault, @as(i64, @intCast(at)) - @as(i64, @intCast(index)), page);
+     }
+ }

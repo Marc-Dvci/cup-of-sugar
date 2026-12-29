@@ -1,0 +1,34 @@
+borrow 2 from worker-2                             14 ms
+   on worker-1, borrows 2 from worker-2, processors 0-1,3-4: second 3: 2507 steps/s, 0 wrong, clock back 0 ns, 
+capture it as it runs                              14 ms
+   on worker-1, borrows 2 from worker-2, processors 0-1,3-4: second 5: 131264 steps/s, 0 wrong, clock back 0 ns, 
+one more processor of its own                      15 ms
+   on worker-1, borrows 2 from worker-2, processors 0-4: second 7: 3023 steps/s, 0 wrong, clock back 0 ns, 
+and one less                                       14 ms
+   on worker-1, borrows 2 from worker-2, processors 0-1,3-4: second 8: 4783 steps/s, 0 wrong, clock back 0 ns, 
+512 MB more memory                                 19 ms
+   on worker-1, borrows 2 from worker-2, processors 0-1,3-4: second 10: 2117 steps/s, 0 wrong, clock back 0 ns, 
+and as much less                                   16 ms
+   on worker-1, borrows 2 from worker-2, processors 0-1,3-4: second 12: 3646 steps/s, 0 wrong, clock back 0 ns, 
+a borrowed processor takes an interrupt over    12769 ms
+   on worker-1, borrows 2 from worker-2, processors 0-1,3-4: second 25: 1881 steps/s, 0 wrong, clock back 0 ns, 
+plug a disk in                                     14 ms
+write to it from a borrowed processor            1195 ms
+take it out                                        16 ms
+   on worker-1, borrows 2 from worker-2, processors 0-1,3-4: second 29: 4836 steps/s, 0 wrong, clock back 0 ns, 
+pause                                             101 ms
+resume                                            548 ms
+   on worker-1, borrows 2 from worker-2, processors 0-1,3-4: second 30: 14475 steps/s, 0 wrong, clock back 0 ns, 
+hibernate                                         375 ms
+wake                                              129 ms
+   on worker-1, borrows 2 from worker-2, processors 0-1,3-4: second 32: 31407 steps/s, 0 wrong, clock back 0 ns, 
+kill the lender's vmm                             387 ms
+   on worker-1, borrows 2 from worker-2, processors 0-1,3-4: second 41: 99403 steps/s, 0 wrong, clock back 0 ns, 
+move it to its lender                            2275 ms
+   on worker-2, borrows 0 from None, processors 0-1: second 44: 16039 steps/s, 0 wrong, clock back 0 ns, 
+borrow from where it was                           13 ms
+   on worker-2, borrows 2 from worker-1, processors 0-1,3-4: second 47: 2356 steps/s, 0 wrong, clock back 0 ns, 
+give back                                          15 ms
+   on worker-2, borrows 0 from None, processors 0-1: second 47: 2356 steps/s, 0 wrong, clock back 0 ns, 
+CHECK over: all right: 9737513 steps, 389500520 additions, 2434355 turns, 0 wrong, 0 died, clock back 0 ns at most 
+0 not as they should be

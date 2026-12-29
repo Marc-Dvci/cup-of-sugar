@@ -1,0 +1,14 @@
+Straddle is a change to Virtax, and each part of it is under the license of what it changes. The full texts are in LICENSES.
+
+1. Kernel: GPL-2.0-only
+   The host module (source/worker/kernel, the changes to worker/kernel in patches/) and the guest kernel's patch and build script
+   (source/guest/linux/straddle, the changes to guest/linux in patches/).
+
+2. Edge: Apache-2.0
+   The changes to Virtax's SDK, vx, API, protocol and model crates in patches/.
+
+3. Core: PolyForm Noncommercial 1.0.0 with the Virtax Small Company Exception
+   Everything else in source/ and patches/: the VMM, the worker, the control server and the cluster.
+
+4. Tools and tests: MIT
+   tools/, tests/, docs/ and this repository's README. Copyright (c) 2026 Marc Donovici.

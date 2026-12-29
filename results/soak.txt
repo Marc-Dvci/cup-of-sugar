@@ -1,0 +1,22 @@
+given back
+23:26:41 0 differ, in 0 rounds; last round 7456
+given back
+23:27:59 0 differ, in 0 rounds; last round 5205
+given back
+23:29:17 0 differ, in 0 rounds; last round 6158
+given back
+23:30:35 0 differ, in 0 rounds; last round 6639
+over
+given back
+23:31:53 0 differ, in 0 rounds; last round 2695
+given back
+23:33:10 0 differ, in 0 rounds; last round 2662
+given back
+23:34:27 0 differ, in 0 rounds; last round 2952
+given back
+23:35:45 0 differ, in 0 rounds; last round 2767
+over
+0: 257259 pages the lender holds, 0 differ
+
+[35546.950618] DEBUG crossings without bytes: 1196432 the same, 0 not
+[ 3159.628072] DEBUG crossings without bytes: 3426458 the same, 0 not

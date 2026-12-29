@@ -1,0 +1,43 @@
+name: checks
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+env:
+  VIRTAX: f7d0ce586aff58cce5ab99763cbe4f42e5c55f2f
+  ZIG: zig-x86_64-linux-0.17.1
+  ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+jobs:
+  rules:
+    name: every state of the page rules, and thirteen broken rules
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Zig, as Virtax builds with it
+        run: |
+          curl -fsSL --retry 3 -o zig.tar.xz "https://ziglang.org/download/0.17.1/$ZIG.tar.xz"
+          echo "$ZIG_SHA256  zig.tar.xz" | sha256sum --check
+          sudo tar -xJf zig.tar.xz -C /usr/local/lib && sudo ln -s "/usr/local/lib/$ZIG/zig" /usr/local/bin/zig
+      - run: tests/broken-rules.sh source/worker/kernel/zig/protocol.zig
+      - run: zig test source/worker/kernel/zig/Keeping.zig
+  patches:
+    name: the patches on Virtax, and the VMM's tests on KVM
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: straddle
+      - name: Virtax with the patches
+        run: |
+          git clone -q https://github.com/boxd-sh/virtax && cd virtax && git checkout -q "$VIRTAX"
+          git config user.name checks && git config user.email checks@localhost
+          git am -q ../straddle/patches/*.patch
+          (cd ../straddle/source && find . -type f -print0) | xargs -0 -I{} cmp ../straddle/source/{} {}
+      - name: What Virtax builds with
+        run: cd virtax && ./setup --release --without-go-modules
+      - name: Processors handed over, settlements, stand-ins
+        run: |
+          cd virtax
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --package virtax-vmm --lib --no-run
+          program=$(cargo test --package virtax-vmm --lib --no-run --message-format=json 2>/dev/null | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1)
+          cd worker/vmm && sudo "$program" --include-ignored straddle

@@ -1,0 +1,2 @@
+20 rounds in 115 s under full load: 12 given back, the lender killed in 8; the slowest answer took 7634 ms; second 112: 4292 steps/s, 0 wrong, clock back 0 ns, 
+[  133.095060] virtax-init: WARN cannot bring a processor online, and tries again processor=14 error=No such device (os error 19)

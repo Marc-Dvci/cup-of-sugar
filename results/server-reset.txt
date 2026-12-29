@@ -1,0 +1,6 @@
+round 1: the lender's server reset; 8 processors again 1194 ms later; before: second 4: 5429 steps/s, 0 wrong; now: second 6: 395901 steps/s, 0 wrong, clock back 0 ns, 
+round 2: the lender's server reset; 8 processors again 1301 ms later; before: second 20: 4814 steps/s, 0 wrong; now: second 22: 392131 steps/s, 0 wrong, clock back 0 ns, 
+round 3: the lender's server reset; 8 processors again 1361 ms later; before: second 40: 3725 steps/s, 0 wrong; now: second 43: 378147 steps/s, 0 wrong, clock back 0 ns, 
+borrows again by itself
+second 53: 123176 steps/s, 0 wrong, clock back 0 ns, 
+3 resets, 0 not as they should be
