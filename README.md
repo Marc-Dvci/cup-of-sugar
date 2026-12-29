@@ -8,7 +8,7 @@ its files and its clock intact.
 
 [One command shows it on a single server](#on-one-server-in-about-a-minute). In [a public run](https://github.com/Marc-Dvci/cup-of-sugar/actions/runs/52519408097) of that command, ten machines lost their lender 100 times each. All ten went on, 1,000 times out of 1,000.
 
-[![The film, 2 min 53 s: sixteen files through xz take 39.5 s on eight processors of its own, 26.3 s with eight borrowed ones, unguarded.](docs/film.png)](https://github.com/Marc-Dvci/cup-of-sugar/releases/download/v1.0.1/cup-of-sugar.mp4)
+[![The film, 2 min 53 s: sixteen files through xz take 39.5 s on eight processors of its own, 26.3 s with eight borrowed ones, unguarded.](docs/film.png)](https://youtu.be/WSWJ9j4iZ9o)
 
 ```text
 $ vx machine create dsk_… --cpus 8 --memory 16G --borrows 8 -- /work       # with room to borrow 8 more later
