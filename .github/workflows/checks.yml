@@ -41,3 +41,34 @@ jobs:
           cargo test --package virtax-vmm --lib --no-run
           program=$(cargo test --package virtax-vmm --lib --no-run --message-format=json 2>/dev/null | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1)
           cd worker/vmm && sudo "$program" --include-ignored straddle
+  first-writes:
+    name: unmaps for 4,096 first writes (${{ matrix.tree }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tree: "0.1.23", commit: f7d0ce586aff58cce5ab99763cbe4f42e5c55f2f, unmaps: 4096 }
+          - { tree: "main of 29 December", commit: 8e08ce98fc357c2dd5872b840cc93d31c9cedfe9, unmaps: 4096 }
+          - { tree: "0.1.23 with patch 0001", commit: f7d0ce586aff58cce5ab99763cbe4f42e5c55f2f, patch: true, unmaps: 0 }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: here
+      - name: Virtax and the test
+        run: |
+          git clone -q https://github.com/boxd-sh/virtax && cd virtax && git checkout -q ${{ matrix.commit }}
+          [ -z "${{ matrix.patch }}" ] || git apply --whitespace=nowarn ../here/patches/0001-*.patch
+          cat ../here/tests/first-writes.rs >> worker/kernel/tests/memory/freeze.rs
+      - name: What Virtax builds with
+        run: cd virtax && ./setup --release --without-go-modules
+      - name: The host module, loaded here, and its unmaps counted
+        run: |
+          cd virtax; export PATH="$HOME/.cargo/bin:$PATH" VIRTAX_KERNEL_HEADERS=/lib/modules/$(uname -r)/build VIRTAX_MODULE_TEST_HOOKS=1
+          test=$(cargo test --package virtax-host-module --test memory --no-run --message-format=json | grep -o '"executable":"[^"]*/memory-[^"]*"' | cut -d'"' -f4)
+          sudo insmod "$(find target -name virtax_host.ko | head -1)"
+          tracing=/sys/kernel/tracing; echo virtax_zap | sudo tee $tracing/set_ftrace_filter
+          sudo env VIRTAX_TRY_DIR=/tmp "$test" --ignored --nocapture --test-threads 1 first_writes_to_memory_nobody_wrote
+          unmaps=$(sudo sh -c "cat $tracing/trace_stat/function*" | awk '/virtax_zap/ {n += $2} END {print n + 0}')
+          echo "4,096 first writes, $unmaps unmaps" | tee -a "$GITHUB_STEP_SUMMARY"; [ "$unmaps" = ${{ matrix.unmaps }} ]

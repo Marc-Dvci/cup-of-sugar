@@ -1,4 +1,4 @@
-Straddle is a change to Virtax, and each part of it is under the license of what it changes. The full texts are in LICENSES.
+Cup of Sugar is a change to Virtax, and each part of it is under the license of what it changes. The full texts are in LICENSES.
 
 1. Kernel: GPL-2.0-only
    The host module (source/worker/kernel, the changes to worker/kernel in patches/) and the guest kernel's patch and build script

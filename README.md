@@ -1,10 +1,12 @@
-# Straddle
+# Cup of Sugar
 
-**Straddle lets one running [Virtax](https://github.com/boxd-sh/virtax) machine use the processors of two servers at once.** One command borrows them, another gives them back. The
-machine's programs are unchanged and keep running, and when the lending server is reset in the middle of the work, the machine carries on with its own processors, its memory,
+[![checks](https://github.com/Marc-Dvci/cup-of-sugar/actions/workflows/checks.yml/badge.svg)](https://github.com/Marc-Dvci/cup-of-sugar/actions/workflows/checks.yml)
+
+**Cup of Sugar lets one running [Virtax](https://github.com/boxd-sh/virtax) machine use the processors of two servers at once.** One command borrows them from the server next door, another gives
+them back. The machine's programs are unchanged and keep running, and when the lending server is reset in the middle of the work, the machine carries on with its own processors, its memory,
 its files and its clock intact.
 
-[![The film, 2 min 46 s: sixteen files through xz take 39.5 s on eight processors of its own, 26.3 s with eight borrowed ones.](docs/film.png)](https://github.com/Marc-Dvci/straddle/releases/download/v1.0.0/straddle.mp4)
+[![The film, 2 min 53 s: sixteen files through xz take 39.5 s on eight processors of its own, 26.3 s with eight borrowed ones, unguarded.](docs/film.png)](https://github.com/Marc-Dvci/cup-of-sugar/releases/download/v1.0.1/cup-of-sugar.mp4)
 
 ```text
 $ vx machine create dsk_… --cpus 8 --memory 16G --borrows 8 -- /work       # with room to borrow 8 more later
@@ -15,8 +17,8 @@ $ vx machine exec mch_… -- nproc
 $ vx machine give-back mch_…
 ```
 
-Virtax can already move a whole machine to a bigger server, when there is one with room for all of it. Straddle is for the other days: your server is full, the job is running, and the
-free processors are next door.
+Virtax can already move a whole machine to a bigger server, when there is one with room for all of it. Cup of Sugar is for the other days: your server is full, the job is running, and the
+free processors are next door. In the code, a machine that sits on two servers *straddles* them, which is where that word in the names of files comes from.
 
 Here are sixteen processes on eight processors of its own and eight borrowed, on two servers of eight cores each. *Guarded* is how a machine borrows unless told otherwise: it outlives its lender.
 `--unguarded` gives that up for speed.
@@ -29,7 +31,7 @@ do, like a database's, are better off at home, as [the whole table](#speed) show
 ## The hard part
 
 A machine expects three things at every instant: all its processors see one memory, an interrupt sent is an interrupt received, and time is the same everywhere. KVM keeps all three inside
-one server. Straddle keeps them between two, over the ordinary TCP between them, with KVM unchanged.
+one server. Cup of Sugar keeps them between two, over the ordinary TCP between them, with KVM unchanged.
 
 ![One machine on two servers. On worker-1, its home: processors 0 to 7, stand-ins for 8 to 15 that pass interrupts on, the disks and the network card, the last settlement, and the host module. On worker-2: processors 8 to 15 and the host module. Pages go both ways between the two modules.](docs/how.png)
 
@@ -66,14 +68,14 @@ machine runs, never backwards.
 
 ### Losing the lender
 
-A borrowed processor may have changed pages that exist nowhere else, and if its server dies, they are gone. Straddle lets the lender run ahead and shows home nothing until home could do
+A borrowed processor may have changed pages that exist nowhere else, and if its server dies, they are gone. So the lender runs ahead and home is shown nothing until it could do
 without it. Whenever home asks for a page a borrowed processor changed, or one of them sends an interrupt or reaches for a disk, the lender holds its processors for a moment and sends one
 settlement: their registers, what they ask for, and every page changed since the last. Home takes a settlement whole or not at all. When the lender vanishes, home starts the borrowed
 processors itself from the last one. What they did since, nobody saw, so they do it again.
 
 A page that has settled before goes as the 8-byte words that changed in it. The lender keeps what it sent last, home's own copy is exactly that, and home checks a sum of the whole page before
-it makes the changes: a page that would come out any other way ends the loan, and home goes on from the settlement before. Eight `xz` rewrite 520,000 pages a second, some twenty words in each, and that
-costs 130 MB/s of network where whole pages would cost 2.1 GB/s.
+it makes the changes: a page that would come out any other way ends the loan, and home goes on from the settlement before. Under sixteen
+`xz`, the network carries about a tenth of what whole pages would cost.
 
 One program on each of the sixteen processors, doing nothing but watching the clock, shows what a loss costs. When the lending VMM is killed, its connections close and home hears of it
 at once: the borrowed processors' programs run again 10 to 18 ms later. When worker-2 itself is reset, its kernel stops without a word, so home waits for a second of silence before it takes worker-2 for lost. The
@@ -93,11 +95,14 @@ before that, so they stay at home, and a build takes a fifth longer than on a ma
 
 ## Two things found on the way
 
-**The first write to a page interrupted every processor, in every Virtax machine.** Before it maps a new page in the place of an old one, the module has to take the old one out of the
-machine's page tables. It asked the kernel whether that page was mapped *anywhere*, and the page a fresh one replaces is the zero page, or one of a snapshot that many machines
-share: it always is. So most first writes sent every processor of the machine an interrupt to unmap nothing. One bit for each page now says whether anything was ever mapped *there*.
-It has nothing to do with borrowing and is a patch of its own, 27 lines against Virtax's module ([`0001`](patches/0001-The-first-write-to-a-page-interrupts-no-processor-th.patch)).
-Eight programs that fill 5 GB of new memory on a machine that has just started ([`fresh.c`](tests/fresh.c)) take 6.7 s with Virtax's own module and 2.8 s with this patch, and the host's processors
+**The first write to memory nobody has touched interrupted the machine's other processors.** Before it maps a new page in the place of an old one, the module has to take the old one out of the
+machine's page tables. It asked the kernel whether that page was mapped *anywhere*, and for memory that was never written the old one is the zero page, which always is. So those writes sent about four
+interrupts each, to unmap nothing. Virtax 0.1.24 ended this for the pages of a point ([#2412](https://github.com/boxd-sh/virtax/issues/2412),
+[#2449](https://github.com/boxd-sh/virtax/pull/2449)); the zero page still goes the old way in
+[`fault.zig`](https://github.com/boxd-sh/virtax/blob/8e08ce98fc357c2dd5872b840cc93d31c9cedfe9/worker/kernel/zig/fault.zig#L42-L52), where 4,096 first writes make 4,096 unmaps on 29 December
+([`first-writes.rs`](tests/first-writes.rs), in this repository's checks). With my patch, one bit for each page says whether anything was ever mapped *there*, and they make none.
+It has nothing to do with borrowing and stands alone, 27 lines against Virtax's module ([`0001`](patches/0001-The-first-write-to-a-page-interrupts-no-processor-th.patch)).
+Eight programs that fill 5 GB of new memory on a machine that has just started ([`fresh.c`](tests/fresh.c)) take 6.7 s with the module of 0.1.23 and 2.8 s with this patch, and the host's processors
 interrupt each other 4,300 times instead of 5.6 million (medians of three runs each, 8 processors).
 
 **KVM's log of written pages can lose a write, and then every write after it.** Settlements read which pages changed from KVM's dirty rings. KVM may take a processor off its core in the middle
@@ -122,7 +127,7 @@ Everything else a machine can do still works while it straddles: `capture`, `res
 
 ## Tested
 
-On two rented servers (AWS c8i.4xlarge, 16 threads each, in one placement group), by `vx` alone, on the release built from these patches as described below. The logs are in [`results`](results).
+On two rented servers (AWS c8i.4xlarge, 16 threads each, in one placement group), on the release built from these patches as described below; the comparison of memories and Virtax's own tests ran on builds of the same source made for tests. The logs are in [`results`](results).
 
 | What | Result |
 |---|---|
@@ -130,15 +135,15 @@ On two rented servers (AWS c8i.4xlarge, 16 threads each, in one placement group)
 | Everything Virtax does to a running machine, done to one that straddles ([`whole.sh`](tests/whole.sh)): capture, resize, plug, pause, hibernate, the lender killed, moved onto its lender | 9,737,513 checked steps, 0 wrong |
 | Eight TCP connections held open through 20 borrows, the lender killed in 9 of them ([`talk.sh`](tests/talk.sh)) | 1,752,289 checked answers, 0 wrong, no connection broken |
 | Eight stays of 75 s under sixteen video encoders or sixteen `xz`, the lender compiling beside them, with a module that compares the memory of both servers as each stay ends ([`compare-memory.patch`](tests/compare-memory.patch)) | 0 pages differ |
-| Twenty borrows under sixteen video encoders and the checker, 12 given back and the lender killed in 8 | 0 wrong, the machine never restarted |
-| The lending server reset three times in the middle of the work (`sysrq b`), the checker running on eight processors of its own and eight borrowed | 0 wrong; eight processors again after 1.2 to 1.4 s; borrows again by itself once the server is back |
-| Virtax's own tests, with the patches | 5,725 of the workspace and 121 of the host module, 20 of them for straddling, pass |
+| Twenty borrows under sixteen video encoders and the checker, 12 given back and the lender killed in 8 ([`often.sh`](tests/often.sh)) | 0 wrong, the machine never restarted |
+| The lending server reset three times in the middle of the work (`sysrq b`), the checker running on eight processors of its own and eight borrowed ([`reset.sh`](tests/reset.sh)) | 0 wrong; eight processors again after 1.2 to 1.4 s; borrows again by itself once the server is back |
+| Virtax's own tests, with the patches | 5,725 of 5,728 in the workspace and 121 of 129 in the host module pass, 20 of them for straddling. Seven of the module's other eight fail on Virtax's own module on these servers too |
 
 [`check.c`](tests/check.c) is what "checked" means in the second row: processes that share memory, locks, pipes and files, hop from processor to processor, and check everything they read.
 
 ### Speed
 
-Medians of three rounds; guarded video ran once. In brackets, how many times faster than on its own eight processors. [`jobs.sh`](tests/jobs.sh) has the jobs, Debian 13's own programs, in a machine of 16 GB.
+Medians of three rounds; guarded video ran once, and unguarded video took between 51.3 and 72.1 s. In brackets, how many times faster than on its own eight processors. [`jobs.sh`](tests/jobs.sh) has the jobs, Debian 13's own programs, in a machine of 16 GB.
 
 | Job | 8 of its own | 8 + 8, unguarded | 8 + 8, guarded | 16 on one server |
 |---|---:|---:|---:|---:|
@@ -157,8 +162,8 @@ Two servers with x86-64, KVM and Linux 6.17 or later, and passwordless `sudo` ov
 **Install the finished release.** It is Virtax 0.1.23 with the programs, the host module and the second guest kernel built from these patches, and Virtax's own installer, unchanged:
 
 ```bash
-git clone https://github.com/Marc-Dvci/straddle && cd straddle
-curl -fL https://github.com/Marc-Dvci/straddle/releases/download/v1.0.0/straddle-release.tar | tar x     # release/
+git clone https://github.com/Marc-Dvci/cup-of-sugar && cd cup-of-sugar
+curl -fL https://github.com/Marc-Dvci/cup-of-sugar/releases/download/v1.0.1/cup-of-sugar-release.tar | tar x     # release/
 (cd release && python3 -m http.server 8099 &)
 $EDITOR tools/cluster.toml                                   # your two servers, and where the release is served
 release/releases/0.1.23-straddle.3/virtax-install-linux-x86_64 up tools/cluster.toml
@@ -167,22 +172,23 @@ release/releases/0.1.23-straddle.3/virtax-install-linux-x86_64 up tools/cluster.
 **Or build it,** which took a quarter of an hour on 16 threads:
 
 ```bash
-git clone https://github.com/Marc-Dvci/straddle
+git clone https://github.com/Marc-Dvci/cup-of-sugar
 git clone https://github.com/boxd-sh/virtax && cd virtax && git checkout f7d0ce586aff58cce5ab99763cbe4f42e5c55f2f
-git am --whitespace=nowarn ../straddle/patches/000*.patch
+git am --whitespace=nowarn ../cup-of-sugar/patches/000*.patch
 ./setup --release --without-go-modules                       # Virtax's own build tools
 guest/linux/straddle/build ~/straddle-kernel                 # the second guest kernel
-../straddle/tools/make-release . ~/official ~/straddle-kernel/bzImage-straddle ~/release
+../cup-of-sugar/tools/make-release . ~/official ~/straddle-kernel/bzImage-straddle ~/release
 ```
 
 `make-release` takes the files of the official release 0.1.23 into `~/official` and puts these programs, this host module and one more kernel in their place. `~/release` is then served as above.
 
-Then, with the `vx` of that release, the commands at the top of this page. `tests/whole.sh MACHINE 2` and `tests/talk.sh MACHINE PEER` repeat the checks above on your own two workers, and
-`tests/jobs.sh`, inside a machine, the timings.
+Then, with the `vx` of that release, the commands at the top of this page. `tests/whole.sh MACHINE 2`, `tests/talk.sh MACHINE PEER`, `tests/often.sh MACHINE` and `tests/reset.sh MACHINE` (which resets the
+lender's host) repeat the checks above on your own two workers, and `tests/jobs.sh`, inside a machine, the timings.
 
 ## What is new
 
-All of it was written during the hackathon, from 27 December 2026 on, against Virtax at commit `f7d0ce586`. The patches add 15,772 lines and take out 136, so a machine
+All of it was written during the hackathon, from 27 December 2026 on, against Virtax at commit `f7d0ce586`:
+[the 42 commits, one by one](https://github.com/Marc-Dvci/virtax/compare/f7d0ce586aff58cce5ab99763cbe4f42e5c55f2f...cup-of-sugar). The patches add 15,772 lines and take out 136, so a machine
 without room to borrow runs as it did. Virtax gave it the ground to stand on: a host module that answers every fault of a machine's memory, a VMM that can save and restore one
 processor at a time, and a cluster whose every node applies the same changes in the same order.
 
@@ -190,8 +196,11 @@ processor at a time, and a cluster whose every node applies the same changes in 
 
 Running one machine on several servers is an old wish. [GiantVM](https://github.com/GiantVM) does it on QEMU, ScaleMP and TidalScale sold it, and
 [FragVisor](https://ssrg.ece.vt.edu/papers/eurosys23.pdf) moves processors between servers while the machine runs, over InfiniBand. FragVisor's checkpoints stop every processor of the machine,
-and it leaves a server that is about to fail before it does. Straddle works over the Ethernet between two ordinary servers and expects the lender to vanish without a word. The rule that
+and it leaves a server that is about to fail before it does. Cup of Sugar works over the Ethernet between two ordinary servers and expects the lender to vanish without a word. The rule that
 makes this possible, show nothing you could not go on from, is the one [Remus](https://www.usenix.org/legacy/event/nsdi08/tech/full_papers/cully/cully_html/index.html) used in 2008 to keep a twin of a whole machine.
+
+In this hackathon, [rmonsur/straddle](https://github.com/rmonsur/straddle) starts a machine with one processor and half its memory on each of two servers. Cup of Sugar lends processors to a machine that is
+already running, takes them back, and goes on when the lender is lost.
 
 ## Licence
 
