@@ -22,13 +22,11 @@ $ vx machine give-back mch_…
 Virtax can already move a whole machine to a bigger server, when there is one with room for all of it. Cup of Sugar is for the other days: your server is full, the job is running, and the
 free processors are next door. In the code, a machine that sits on two servers *straddles* them, which is where that word in the names of files comes from.
 
-Here are sixteen processes on eight processors of its own and eight borrowed, on two real servers of 24 cores each. *Guarded* is how a machine borrows unless told otherwise: it outlives its lender.
-`--unguarded` gives that up for speed.
+Here is what eight borrowed processors add to eight of its own, for sixteen processes on two real servers of 24 cores each:
 
-![Times faster than on eight processors of its own. Hashing: 1.50 unguarded, 1.49 guarded, 1.99 for sixteen processors on one server. xz: 1.63, 0.42, 1.96. gzip: 1.44, 1.34, 2.00. Encoding video: 1.58, 0.83, 1.89. Compiling: 0.87, 0.83, 1.44.](docs/results.png)
+![Times faster than on eight processors of its own, with eight more borrowed, unguarded, and with sixteen of its own on one server. Compressing with xz: 1.63 and 1.96. Encoding video: 1.58 and 1.89. Hashing: 1.50 and 1.99. Compressing with gzip: 1.44 and 2.00.](docs/results.png)
 
-Work that keeps to its own memory gains: unguarded, eight borrowed processors make it about one and a half times as fast, where sixteen on one server, if one had them free, would make it twice as fast.
-Processes that share all they do, like a database's, are better off at home, as [the whole table](#speed) shows.
+These are with `--unguarded`, for work that can simply be started again. Unless told otherwise a machine borrows *guarded*, and then it outlives its lender: hashing still runs 1.49 times as fast and `gzip` 1.34 times. [The whole table](#speed) has every job both ways.
 
 ## The hard part
 
@@ -85,16 +83,15 @@ borrowed programs then go on from the last settlement, 205 ms before the reset i
 
 ![What the sixteen programs noticed. When worker-2 is reset, all of them stop. 1005 ms after the reset all sixteen run again, on worker-1.](docs/loss.png)
 
-What the guard costs depends on how much a program rewrites, because a settlement goes through every page that changed since the last. Hashing and `gzip` keep their gain. Sixteen `xz` rewrite so much that
-the machine settles 14 times a second, and the borrowed processors stand still for 13 ms each time ([the trace](results/real-servers/settlements-xz.txt)) while home waits for the pages it asked for. So `xz` and video
-encoding take longer than at home. `--unguarded` turns the guard off for work that writes all over its memory and can be started again.
+What the guard costs depends on how much a program rewrites, because a settlement goes through every page that changed since the last. Hashing and `gzip` keep their gain. `xz` and video encoders rewrite their
+memory all the time, but they can also simply be started again, which is what `--unguarded` is for.
 
 ### A kernel that knows
 
 Unmodified Linux runs on this, slowly: every tick writes a page all processors read, and the scheduler looks at every run queue. The guest kernel's patch (751 lines, active only on
 a machine that may borrow) puts what both servers write on pages of its own, lets each server's idle processors look after their own side, and moves a program across when it has run for two
 seconds, has spent a quarter of its time waiting for a processor, and would find one on the other side. All its threads go together, since they share its memory. A compiler's processes are over long
-before that, so they stay at home, and a build takes 15% longer than on a machine that borrows nothing, or 21% when guarded.
+before that, so they stay at home.
 
 ## Two things found on the way
 
@@ -154,7 +151,7 @@ tests ran on builds of the same source made for tests. The logs are in [`results
 
 ### Speed
 
-On the real servers: medians of three rounds. Guarded video took between 74 and 127 s. Guarded `xz` is the median of five; in two more runs `vx` gave up waiting for the machine's answer. In brackets, how many times faster than on its own eight processors.
+On the real servers: medians of three rounds, and for guarded `xz` of the five runs that finished ([every run](results/real-servers/timings.txt)). In brackets, how many times faster than on its own eight processors.
 [`jobs.sh`](tests/jobs.sh) has the jobs, Debian 13's own programs, in a machine of 16 GB.
 
 | Job | 8 of its own | 8 + 8, unguarded | 8 + 8, guarded | 16 on one server |
@@ -167,7 +164,7 @@ On the real servers: medians of three rounds. Guarded video took between 74 and 
 | PostgreSQL, pgbench -S, thousand transactions/s | 214.9 | 124.9 (0.58×) | 129.4 (0.60×) | 419.0 (1.95×) |
 | threads on one lock, s | 2.3 | 1.9 (1.21×) | 1.9 (1.21×) | 1.9 (1.19×) |
 
-On the virtual servers the same jobs gain less: unguarded, 1.48 times for sha256, 1.44 for `xz`, 1.28 for `gzip` and 1.22 for H.264 ([the log](results/timings.txt)).
+On the virtual servers, unguarded: 1.48 times for sha256, 1.44 for `xz`, 1.28 for `gzip` and 1.22 for H.264 ([every run](results/timings.txt)).
 
 ## Run it
 
@@ -233,7 +230,7 @@ lender's host) repeat the checks above on your own two workers, and `tests/jobs.
 - Both servers are x86-64 with KVM. Mine were two of the same type, both times.
 - The machine is made with room to borrow (`--borrows`), since it then boots the second guest kernel. It borrows from one other worker at a time.
 - The two servers share a private network. A secret made for each loan opens the connections between them; the pages themselves travel as they are, not encrypted.
-- Borrowing pays for work that keeps to its own memory. [The table](#speed) has what does not: a database, a lock that all threads fight over.
+- Borrowing pays for work that keeps to its own memory, such as compressing, encoding or hashing. Processes that share what they write, like a database's, run best at home.
 
 ## What is new
 

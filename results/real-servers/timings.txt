@@ -91,3 +91,9 @@ guarded xz again, each in a loan of its own
 guarded processors=16 xz 88770 ms
 guarded processors=16 xz 87279 ms
 guarded processors=16 xz 92450 ms
+
+what vx said in these four:
+try 1, 18:01:34: exit 125 after 77149 ms:  | error: the machine's worker, or init in the machine, does not answer   machine: mch_d96bd1493c638df2ba27
+try 2, 18:03:05: exit 0 after 88885 ms: xz 88770 ms  |
+try 3, 18:04:35: exit 0 after 87423 ms: xz 87279 ms  |
+try 4, 18:06:09: exit 0 after 92548 ms: xz 92450 ms  |
