@@ -28,6 +28,18 @@ Here is what eight borrowed processors add to eight of its own, for sixteen proc
 
 These are with `--unguarded`, for work that can simply be started again. Unless told otherwise a machine borrows *guarded*, and then it outlives its lender: hashing still runs 1.49 times as fast and `gzip` 1.34 times. [The whole table](#speed) has every job both ways.
 
+## For judges
+
+| Time | Look at | What it shows |
+|---|---|---|
+| 1 min | [The public run](https://github.com/Marc-Dvci/cup-of-sugar/actions/runs/52519408097) | Ten machines lose their lender 100 times each, and go on 1,000 times out of 1,000 |
+| 2 min, one server | [`sudo tests/one-server.sh`](#on-one-server-in-about-a-minute) | The same on your own server, 20 times, with no cluster |
+| 5 min | [`protocol.zig`](source/worker/kernel/zig/protocol.zig) | Who may use a page: all the rules, and the test that walks every state they can reach |
+| 5 min | [`settle.rs`](source/worker/vmm/src/vm/straddle/settle.rs) | What home may see of a borrowed processor, and how it goes on without the lender |
+| 5 min | [`stand_in.rs`](source/worker/vmm/src/vm/straddle/stand_in.rs) | How an interrupt finds a processor that KVM does not have |
+| 5 min | [Two things found on the way](#two-things-found-on-the-way) | A fault of Virtax's module, fixed in 0.1.27 from my report, and one of KVM's log of written pages |
+| 10 min | [The 42 commits](https://github.com/Marc-Dvci/virtax/compare/f7d0ce586aff58cce5ab99763cbe4f42e5c55f2f...cup-of-sugar) | What was changed in Virtax, step by step |
+
 ## The hard part
 
 A machine expects three things at every instant: all its processors see one memory, an interrupt sent is an interrupt received, and time is the same everywhere. KVM keeps all three inside
@@ -97,14 +109,11 @@ before that, so they stay at home.
 
 **The first write to memory nobody has touched interrupted the machine's other processors.** Before it maps a new page in the place of an old one, the module has to take the old one out of the
 machine's page tables. It asked the kernel whether that page was mapped *anywhere*, and for memory that was never written the old one is the zero page, which always is. So those writes sent about four
-interrupts each, to unmap nothing. Virtax 0.1.24 ended this for the pages of a point ([#2412](https://github.com/boxd-sh/virtax/issues/2412),
-[#2449](https://github.com/boxd-sh/virtax/pull/2449)); the zero page still goes the old way in
-[`fault.zig`](https://github.com/boxd-sh/virtax/blob/8e08ce98fc357c2dd5872b840cc93d31c9cedfe9/worker/kernel/zig/fault.zig#L42-L52), where 4,096 first writes make 4,096 unmaps on 29 December
-([`first-writes.rs`](tests/first-writes.rs), in this repository's checks). With my patch, one bit for each page says whether anything was ever mapped *there*, and they make none.
-I have reported it ([#3019](https://github.com/boxd-sh/virtax/issues/3019)). It has nothing to do with borrowing and stands alone, 27 lines against Virtax's module ([`0001`](patches/0001-The-first-write-to-a-page-interrupts-no-processor-th.patch)).
+interrupts each, to unmap nothing. I reported it with its cause, a test that counts the unmaps ([`first-writes.rs`](tests/first-writes.rs), in this repository's checks) and a patch
+([#3019](https://github.com/boxd-sh/virtax/issues/3019)). Virtax confirmed it and fixed it in [0.1.27](https://github.com/boxd-sh/virtax/releases/tag/v0.1.27), whose notes give the measurement from the report: 7.4 s against 2.6 s
+for 5 GiB of first writes. In my patch one bit for each page says whether anything was ever mapped *there*. It has nothing to do with borrowing and stands alone, 27 lines against the module of 0.1.23 ([`0001`](patches/0001-The-first-write-to-a-page-interrupts-no-processor-th.patch)).
 Eight programs that fill 5 GB of new memory on a machine that has just started ([`fresh.c`](tests/fresh.c)) take 6.7 s on the virtual servers below with the module of 0.1.23 and 2.8 s with this patch, and the host's processors
-interrupt each other 4,300 times instead of 5.6 million (medians of three runs each, 8 processors). On the official 0.1.26 the same takes 7.4 s, and 2.6 s with three of its lines changed
-([`zero-page-0.1.26.patch`](tests/zero-page-0.1.26.patch)).
+interrupt each other 4,300 times instead of 5.6 million (medians of three runs each, 8 processors).
 
 **KVM's log of written pages can lose a write, and then every write after it.** Settlements read which pages changed from KVM's dirty rings. KVM may take a processor off its core in the middle
 of logging a page, and just then it writes a mark of its own into the machine's memory ("this processor is not running"), which it logs too, in the same slot. One write is lost, the ring is
@@ -192,6 +201,8 @@ one machine: 2 processors of its own, 2 to borrow; second 0: 148897 steps/s, 0 w
   inside:  CHECK over: all right: 1132011 steps, 45280440 additions, 282633 turns, 0 wrong, 0 died, clock back 0 ns at most
   outside: TALK over: 8 connections, 713618 answers, 0 wrong, 0 broke, the longest answer took 948094 us
 ```
+
+The checker is the hardest case there is, on purpose: all its processes write the same pages, so while processors are lent nearly every step waits for a page to cross. That is why it counts fewer steps a second then.
 
 `UNGUARDED=1` before it shows what the guard is for: the machine ends with its first lender. [The public run](https://github.com/Marc-Dvci/cup-of-sugar/actions/runs/52519408097) does both on GitHub's servers.
 
