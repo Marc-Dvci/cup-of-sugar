@@ -28,7 +28,7 @@ jobs:
           mkdir ../parts && release/build-host-dkms 0.1.30-straddle ../parts ../sources | tail -1
           dpkg-deb -x ../parts/*_all.deb ../deb && rm ../parts/*; cp -r ../deb/usr/src/virtax-host-* ../parts/module
           cp target/release/virtax-vmm target/release/examples/drive ../parts/ && strip ../parts/virtax-vmm ../parts/drive
-          curl -fsSL https://github.com/Marc-Dvci/cup-of-sugar/releases/download/${{ inputs.release || 'v2.0.0' }}/cup-of-sugar-release.tar | tar x --wildcards '*/virtax-guest-x86_64.tar.gz'
+          curl -fsSL --retry 8 --retry-all-errors -o release.tar "https://github.com/Marc-Dvci/cup-of-sugar/releases/download/${{ inputs.release || 'v2.0.0' }}/cup-of-sugar-release.tar" && tar xf release.tar --wildcards '*/virtax-guest-x86_64.tar.gz'
           tar xzf release/releases/*/virtax-guest-x86_64.tar.gz -C ../parts ./bzImage-straddle
           cd ../parts && ls -la && tar czf ../one-server.tar.gz .
       - uses: actions/upload-artifact@v5
