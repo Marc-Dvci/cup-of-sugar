@@ -12,6 +12,8 @@ use virtax_machine::Bytes;
 use crate::common::{Opened, own, removed};
 use crate::mapping::Mapping;
 
+mod lenders;
+
 const WORDS: u64 = PAGE / 8;
 
 const HOW: Across = Across {
@@ -21,6 +23,7 @@ const HOW: Across = Across {
     ahead: 32,
     settles: false,
     logged: false,
+    lender: 0,
 };
 
 /// One memory as its two hosts see it.
@@ -41,6 +44,14 @@ fn links(count: usize) -> (Vec<TcpStream>, Vec<TcpStream>) {
             (near, far)
         })
         .unzip()
+}
+
+/// Cuts the connections: the module ends the others itself as soon as one is.
+fn cut(links: &[TcpStream]) {
+    for (at, link) in links.iter().enumerate() {
+        let is_cut = link.shutdown(std::net::Shutdown::Both);
+        assert!(at != 0 || is_cut.is_ok(), "the first is cut here");
+    }
 }
 
 impl Straddling {
@@ -79,8 +90,13 @@ impl Straddling {
     }
 
     /// Joins the two, and gives home's and away's ends of what joins them.
+    /// As many connections as give a memory that settles some of their own for that.
     fn join(&self, how: &Across) -> (Vec<TcpStream>, Vec<TcpStream>) {
-        let (near, far) = links(2);
+        self.join_by(how, if how.settles { 5 } else { 2 })
+    }
+
+    fn join_by(&self, how: &Across, count: usize) -> (Vec<TcpStream>, Vec<TcpStream>) {
+        let (near, far) = links(count);
         // It is away's processors that are logged.
         let home = Across {
             logged: false,
@@ -97,8 +113,8 @@ impl Straddling {
 
     /// Everything home again.
     fn gather(&self) {
-        assert_eq!(self.home.1.memory.gather().expect("home gathers"), 0);
-        self.away.1.memory.gather().expect("away lets go");
+        assert_eq!(self.home.1.memory.gather(0).expect("home gathers"), 0);
+        self.away.1.memory.gather(0).expect("away lets go");
     }
 
     fn side(&self, home: bool) -> Words {
@@ -228,7 +244,7 @@ fn adds_are_kept(how: &Across, beside: impl Fn(&Memory) + Sync) {
             let last = away.settle(&[0]).expect("away settles");
             let (home, mut state) = (&both.home.1.memory, Vec::new());
             while home
-                .told(&mut state)
+                .told(0, &mut state)
                 .expect("home is told")
                 .expect("away is there")
                 < last
@@ -409,7 +425,7 @@ fn a_page_that_goes_along_with_another_is_nowhere_read_as_it_was_before() {
         old
     });
     assert_eq!(old, 0, "pages home read as they were before");
-    let beside = both.home.1.memory.crossings().expect("counts");
+    let beside = both.home.1.memory.crossings(0).expect("counts");
     println!("virtax-try: {BLOCKS} times 64 pages read by both, then written by one: {beside:?}");
     both.gather();
     both.end();
@@ -565,7 +581,7 @@ fn no_mark_a_walker_made_is_lost() {
     }
     both.join(&HOW);
     let walked = [Again::walked(&both.home.1), Again::walked(&both.away.1)];
-    let before = both.away.1.memory.crossings().expect("counts");
+    let before = both.away.1.memory.crossings(0).expect("counts");
     let until = Instant::now() + long();
     let mut round = 0;
     let mut marks = 0u64;
@@ -616,7 +632,7 @@ fn no_mark_a_walker_made_is_lost() {
         }
         round += 1;
     }
-    let after = both.away.1.memory.crossings().expect("counts");
+    let after = both.away.1.memory.crossings(0).expect("counts");
     println!(
         "virtax-try: {marks} marks of walkers on two hosts in {round} rounds, none lost; {} pages came to one of them",
         after.came_pages - before.came_pages
@@ -680,7 +696,7 @@ fn a_page_comes_in_microseconds() {
         at(90),
         at(99)
     );
-    let crossed = both.away.1.memory.crossings().expect("counts");
+    let crossed = both.away.1.memory.crossings(0).expect("counts");
     assert_eq!(crossed.for_read, PAGES);
     assert_eq!(crossed.came_pages, PAGES);
     both.gather();
@@ -752,7 +768,7 @@ fn a_host_that_goes_leaves_the_other_with_what_it_has() {
         link.shutdown(std::net::Shutdown::Both).expect("it is cut");
     }
     let until = Instant::now() + Duration::from_secs(5);
-    while !both.home.1.memory.crossings().expect("counts").broken {
+    while !both.home.1.memory.crossings(0).expect("counts").broken {
         assert!(Instant::now() < until, "home hears of it");
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -761,10 +777,10 @@ fn a_host_that_goes_leaves_the_other_with_what_it_has() {
         .home
         .1
         .memory
-        .gather()
+        .gather(0)
         .expect("home gathers what it can");
     assert!(missing >= 1, "page 1 went with the other host");
-    both.away.1.memory.gather().expect("away lets go");
+    both.away.1.memory.gather(0).expect("away lets go");
     both.end();
 }
 
@@ -869,7 +885,7 @@ fn states(told: &[u8]) -> Vec<[u64; 2]> {
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn a_host_lost_at_any_moment_loses_nothing_that_was_seen() {
-    nothing_is_lost(false);
+    nothing_is_lost(false, 5);
 }
 
 /// The same where the pages stay open to the processors' writes and what they write
@@ -877,10 +893,17 @@ fn a_host_lost_at_any_moment_loses_nothing_that_was_seen() {
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn a_host_lost_at_any_moment_loses_nothing_that_was_logged() {
-    nothing_is_lost(true);
+    nothing_is_lost(true, 5);
 }
 
-fn nothing_is_lost(logged: bool) {
+/// The same with a single connection for the pages and the settlements.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_host_lost_at_any_moment_loses_nothing_that_was_logged_by_one_connection() {
+    nothing_is_lost(true, 2);
+}
+
+fn nothing_is_lost(logged: bool, connections: usize) {
     const PAGES: u64 = 48;
     let how = Across {
         settles: true,
@@ -907,7 +930,7 @@ fn nothing_is_lost(logged: bool) {
             })
             .collect();
         while Instant::now() < until {
-            let (near, far) = both.join(&how);
+            let (near, far) = both.join_by(&how, connections);
             // SAFETY: the child runs only what is written here, and ends in _exit or by a signal.
             let child = unsafe { libc::fork() };
             assert!(child >= 0, "a process for the other host");
@@ -919,7 +942,7 @@ fn nothing_is_lost(logged: bool) {
             let memory = &both.home.1.memory;
             let telling = scope.spawn(move || {
                 let (mut state, mut last, mut rounds) = (Vec::new(), None, 0);
-                while let Some(round) = memory.told(&mut state).expect("home is told") {
+                while let Some(round) = memory.told(0, &mut state).expect("home is told") {
                     rounds += 1;
                     assert_eq!(round, rounds, "every settlement, in order");
                     last = Some(states(&state));
@@ -935,7 +958,7 @@ fn nothing_is_lost(logged: bool) {
             whole += u64::from(rounds > 0);
             settled += rounds;
             assert_eq!(
-                memory.gather().expect("home goes on"),
+                memory.gather(0).expect("home goes on"),
                 0,
                 "nothing is missing"
             );
@@ -944,7 +967,7 @@ fn nothing_is_lost(logged: bool) {
                 libc::kill(child, libc::SIGKILL);
                 libc::waitpid(child, std::ptr::null_mut(), 0);
             }
-            both.away.1.memory.gather().expect("away lets go");
+            both.away.1.memory.gather(0).expect("away lets go");
             // Home runs the lost processors itself, from where they last settled.
             if let Some(last) = last {
                 away = last;
@@ -1005,7 +1028,11 @@ fn a_memory_that_settled_is_home_at_once() {
     let held = began.elapsed();
     let mut state = Vec::new();
     assert_eq!(
-        both.home.1.memory.told(&mut state).expect("home is told"),
+        both.home
+            .1
+            .memory
+            .told(0, &mut state)
+            .expect("home is told"),
         Some(1)
     );
     assert_eq!(state, [1, 2, 3]);
@@ -1043,12 +1070,12 @@ fn only_what_changed_waits_for_a_settlement() {
     away.at(100, 1).store(7, Ordering::SeqCst);
     let last = both.away.1.memory.settle(&[0]).expect("away settles");
     // Home hears of it once all of it is sent.
-    let told = both.home.1.memory.told(&mut Vec::new());
+    let told = both.home.1.memory.told(0, &mut Vec::new());
     assert_eq!(told.expect("home is told"), Some(last));
-    let before = both.away.1.memory.crossings().expect("counts").sent_pages;
+    let before = both.away.1.memory.crossings(0).expect("counts").sent_pages;
     assert_eq!(home.at(100, 1).load(Ordering::SeqCst), 7);
     assert_eq!(
-        both.away.1.memory.crossings().expect("counts").sent_pages,
+        both.away.1.memory.crossings(0).expect("counts").sent_pages,
         before
     );
     // Changed again, it waits: for as long as away does not settle.
@@ -1103,16 +1130,16 @@ fn a_page_that_settles_again_goes_as_what_changed_in_it() {
     let mut last = 0;
     let mut settle = |written: &[u64]| {
         let round = memory.settle_logged(&[0], written).expect("away settles");
-        let told = both.home.1.memory.told(&mut Vec::new());
+        let told = both.home.1.memory.told(0, &mut Vec::new());
         assert_eq!(told.expect("home is told"), Some(round));
-        let all = memory.crossings().expect("counts").sent_changes;
+        let all = memory.crossings(0).expect("counts").sent_changes;
         std::mem::replace(&mut last, all).abs_diff(all)
     };
-    // The first time, home has nothing of them that away knows of.
+    // Already the first time, home has each as it gave it.
     for page in 0..PAGES {
         write(&mut is, page, page, 1);
     }
-    assert_eq!(settle(&pages), 0);
+    assert_eq!(settle(&pages), PAGES);
     // From one word to three quarters of the page: only then it goes whole.
     for page in 0..PAGES {
         for word in 0..=page * 2 {
@@ -1120,37 +1147,53 @@ fn a_page_that_settles_again_goes_as_what_changed_in_it() {
         }
     }
     assert_eq!(settle(&pages), 192);
-    // Written with what was there already, it goes as no change at all.
+    // Written with what was there already, it does not go at all.
     for page in 0..PAGES {
         let same = is[usize::try_from(page).unwrap()][3];
         write(&mut is, page, 3, same);
     }
-    assert_eq!(settle(&pages), PAGES);
-    // Zeros are said to be zeros, and nothing is known of them after.
+    assert_eq!(settle(&pages), 0);
+    // Zeros are said to be zeros, and what comes after by what is not.
     for word in 0..WORDS {
         write(&mut is, 5, word, 0);
     }
     assert_eq!(settle(&[5]), 0);
     write(&mut is, 5, 9, 9);
     assert_eq!(settle(&[5]), 0);
-    // Home has it meanwhile, and changes it: what away kept of it is no longer so.
+    // Home has it meanwhile, and changes it: away has it anew then, as home gave it.
     std::thread::scope(|scope| {
         let taking = scope.spawn(move || home.at(6, 11).store(12, Ordering::SeqCst));
         while !taking.is_finished() {
-            if memory.crossings().is_ok() {
+            if memory.crossings(0).is_ok() {
                 settle(&[]);
             }
         }
     });
     is[6][11] = 12;
     write(&mut is, 6, 12, 13);
-    assert_eq!(settle(&[6]), 0);
+    assert_eq!(settle(&[6]), 1);
     write(&mut is, 6, 13, 14);
     assert_eq!(settle(&[6]), 1);
-    // The other host is lost: home has it all.
-    for link in &near {
-        link.shutdown(std::net::Shutdown::Both).expect("it is cut");
+    // Of a page of zeros home keeps nothing: once it has read it, away writes it anew.
+    for word in 0..WORDS {
+        write(&mut is, 7, word, 0);
     }
+    assert_eq!(settle(&[7]), 0);
+    std::thread::scope(|scope| {
+        let reading = scope.spawn(move || home.at(7, 3).load(Ordering::SeqCst));
+        while !reading.is_finished() {
+            if memory.crossings(0).is_ok() {
+                settle(&[]);
+            }
+        }
+        assert_eq!(reading.join().expect("home reads it"), 0);
+    });
+    write(&mut is, 7, 3, 21);
+    assert_eq!(settle(&[7]), 0);
+    write(&mut is, 7, 4, 22);
+    assert_eq!(settle(&[7]), 1);
+    // The other host is lost: home has it all.
+    cut(&near);
     both.gather();
     for (page, words) in (0..).zip(&is) {
         for (word, value) in (0..).zip(words) {
@@ -1181,7 +1224,7 @@ fn changes_that_wait_for_the_connection_arrive_as_they_were_told() {
     let pages: Vec<u64> = (0..PAGES).collect();
     let settle = || {
         let settled = memory.settle_logged(&[0], &pages).expect("away settles");
-        let told = both.home.1.memory.told(&mut Vec::new());
+        let told = both.home.1.memory.told(0, &mut Vec::new());
         assert_eq!(told.expect("home is told"), Some(settled));
     };
     let is = |page: u64, word: u64, round: u64| (page << 20 | word << 8 | round) * 3 + 1;
@@ -1217,7 +1260,7 @@ fn changes_that_wait_for_the_connection_arrive_as_they_were_told() {
             settle();
         }
     });
-    let crossed = memory.crossings().expect("counts");
+    let crossed = memory.crossings(0).expect("counts");
     let changes = (PAGES - ASKED) * (ROUNDS - 1);
     assert!(crossed.sent_changes > changes * 9 / 10, "{crossed:?}");
     let expected: Vec<Vec<u64>> = (ASKED..PAGES)
@@ -1227,9 +1270,7 @@ fn changes_that_wait_for_the_connection_arrive_as_they_were_told() {
                 .collect()
         })
         .collect();
-    for link in &near {
-        link.shutdown(std::net::Shutdown::Both).expect("it is cut");
-    }
+    cut(&near);
     both.gather();
     for (page, words) in (ASKED..).zip(&expected) {
         for (word, value) in (0..).zip(words) {

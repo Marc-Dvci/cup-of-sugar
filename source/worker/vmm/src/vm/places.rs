@@ -1,8 +1,8 @@
 //! Where each of a machine's processors runs: here, or, while the machine
-//! straddles two servers, on the other one.
+//! straddles more servers than one, on one of the others.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use kvm_ioctls::VcpuFd;
@@ -13,6 +13,9 @@ use super::bus::lock;
 const WAKE: u8 = 31;
 
 type Caught = Arc<dyn Fn(u8, u8) + Send + Sync>;
+
+/// How many other servers may lend a machine processors at once.
+pub const MOST_LENDERS: usize = virtax_host_module::MOST_LENDERS;
 
 /// Where an access to a device goes: to a port, or to an address in memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,9 +52,11 @@ pub trait AtHome: Send + Sync {
 /// every one is, the asking is one load.
 pub struct Places {
     elsewhere: [AtomicBool; 256],
+    /// On which of the other servers, for one that is.
+    with: [AtomicU8; 256],
     /// The stand-in of a processor that is elsewhere has told that it runs.
     awake: [AtomicBool; 256],
-    caught: Mutex<Option<Caught>>,
+    caught: Mutex<[Option<Caught>; MOST_LENDERS]>,
     devices: OnceLock<Box<dyn AtHome>>,
     /// What a processor's next read finds, by processor, and whether any is there:
     /// one that read on a server that was lost, which had the answer, reads again.
@@ -63,8 +68,9 @@ impl Default for Places {
     fn default() -> Self {
         Self {
             elsewhere: [const { AtomicBool::new(false) }; 256],
+            with: [const { AtomicU8::new(0) }; 256],
             awake: [const { AtomicBool::new(false) }; 256],
-            caught: Mutex::new(None),
+            caught: Mutex::default(),
             devices: OnceLock::new(),
             found: Mutex::default(),
             any_found: AtomicBool::new(false),
@@ -89,6 +95,21 @@ impl Places {
         self.elsewhere
             .get(id)
             .is_some_and(|elsewhere| elsewhere.load(Ordering::Acquire))
+    }
+
+    /// Whether the processor is on that one of the other servers.
+    pub fn is_with(&self, id: usize, lender: u8) -> bool {
+        self.is_elsewhere(id)
+            && self
+                .with
+                .get(id)
+                .is_some_and(|with| with.load(Ordering::Acquire) == lender)
+    }
+
+    /// The processor goes to that one of the other servers: said while it is held still.
+    pub fn goes_to(&self, id: u8, lender: u8) {
+        self.with[usize::from(id)].store(lender, Ordering::Release);
+        self.set_elsewhere(id, true);
     }
 
     /// Said while the processor is held still.
@@ -129,9 +150,12 @@ impl Places {
         same
     }
 
-    /// Who is told of the interrupts sent to a processor that is elsewhere.
-    pub fn tell(&self, caught: Option<Caught>) {
-        *lock(&self.caught) = caught;
+    /// Who is told of the interrupts sent to a processor that is on that one of the other
+    /// servers.
+    pub fn tell(&self, lender: u8, caught: Option<Caught>) {
+        if let Some(slot) = lock(&self.caught).get_mut(usize::from(lender)) {
+            *slot = caught;
+        }
     }
 
     /// What processor `id` wrote to a port, when it was its stand-in that wrote:
@@ -144,7 +168,8 @@ impl Places {
             self.awake[id].store(true, Ordering::Release);
             return true;
         }
-        let caught = lock(&self.caught).clone();
+        let lender = usize::from(self.with[id].load(Ordering::Acquire));
+        let caught = lock(&self.caught).get(lender).cloned().flatten();
         if let (Some(caught), Ok(id), Some(vector)) = (caught, u8::try_from(id), data.first()) {
             caught(id, *vector);
         }
@@ -187,10 +212,13 @@ mod tests {
     fn what_a_stand_in_writes_is_told_and_what_the_machine_writes_is_not() {
         let places = Places::default();
         let told = Arc::new(Mutex::new(Vec::new()));
-        places.tell(Some(Arc::new({
-            let told = told.clone();
-            move |id, vector| lock(&told).push((id, vector))
-        })));
+        places.tell(
+            0,
+            Some(Arc::new({
+                let told = told.clone();
+                move |id, vector| lock(&told).push((id, vector))
+            })),
+        );
         assert!(!places.caught(1, &[251]));
         places.set_elsewhere(1, true);
         assert!(!places.is_awake(1));
@@ -201,5 +229,31 @@ mod tests {
         places.set_elsewhere(1, false);
         assert!(!places.caught(1, &[253]));
         assert_eq!(*lock(&told), [(1, 251)]);
+    }
+
+    #[test]
+    fn who_hears_of_an_interrupt_is_the_server_its_processor_is_on() {
+        let places = Places::default();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        for lender in [0, 2] {
+            let told = told.clone();
+            places.tell(
+                lender,
+                Some(Arc::new(move |id, vector| {
+                    lock(&told).push((lender, id, vector));
+                })),
+            );
+        }
+        places.goes_to(4, 0);
+        places.goes_to(5, 2);
+        assert!(places.is_with(4, 0) && places.is_with(5, 2) && !places.is_with(5, 0));
+        assert!(!places.is_with(3, 0), "it is here");
+        assert!(places.caught(4, &[40]) && places.caught(5, &[41]));
+        assert_eq!(*lock(&told), [(0, 4, 40), (2, 5, 41)]);
+        places.tell(2, None);
+        assert!(places.caught(5, &[42]) && places.caught(4, &[43]));
+        assert_eq!(lock(&told).last(), Some(&(0, 4, 43)));
+        places.set_elsewhere(5, false);
+        assert!(!places.is_with(5, 2));
     }
 }

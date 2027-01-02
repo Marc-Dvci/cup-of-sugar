@@ -10,7 +10,7 @@ fn at(rules: u32) -> State {
         rules,
         ..Default::default()
     });
-    for (name, cpus) in [("home", 8), ("lender", 8), ("small", 1)] {
+    for (name, cpus) in [("home", 8), ("lender", 8), ("another", 8), ("small", 1)] {
         done::<proto::Member>(tell(
             &mut state,
             Change::Join(proto::JoinNode {
@@ -80,8 +80,12 @@ fn refused(outcome: Outcome) -> String {
     }
 }
 
-/// A machine on `home` with room to borrow `most`, which runs.
+/// A machine on `home` with room to borrow `most` of one worker, which runs.
 fn runs(state: &mut State, most: u32) -> proto::Placed {
+    runs_with(state, most, None)
+}
+
+fn runs_with(state: &mut State, most: u32, lenders: Option<u32>) -> proto::Placed {
     let made: proto::Placed = done(tell(
         state,
         Change::CreateMachine(proto::CreateMachine {
@@ -104,6 +108,7 @@ fn runs(state: &mut State, most: u32) -> proto::Placed {
                     }),
                     interrupt_controller: None,
                     borrows: Some(most),
+                    lenders,
                 }))),
             }),
             ..Default::default()
@@ -135,32 +140,53 @@ fn borrow(state: &mut State, from: &str, cpus: u32) -> Outcome {
     )
 }
 
+fn give_back(state: &mut State, from: Option<&str>) -> Outcome {
+    tell(
+        state,
+        Change::GiveBackProcessors(proto::GiveBackProcessors {
+            machine: "mch_1".into(),
+            from: from.map(Into::into),
+        }),
+    )
+}
+
+/// How many it has room for of one worker, and what it borrows of the first and how many.
 fn has(placed: &proto::Placed) -> (u32, u32, &str) {
     let borrows = placed.borrows.as_ref().expect("room to borrow");
-    (borrows.most, borrows.cpus, &borrows.from)
+    let first = borrows.loans.first();
+    (
+        borrows.most,
+        first.map_or(0, |loan| loan.cpus),
+        first.map_or("", |loan| &loan.from),
+    )
+}
+
+/// What it borrows, of each.
+fn all(placed: &proto::Placed) -> Vec<(u32, &str)> {
+    let borrows = placed.borrows.as_ref().expect("room to borrow");
+    borrows
+        .loans
+        .iter()
+        .map(|loan| (loan.cpus, loan.from.as_str()))
+        .collect()
 }
 
 #[test]
 fn a_machine_borrows_what_it_has_room_for_and_gives_it_back() {
-    let mut state = at(crate::rules::THIRTEENTH);
+    let mut state = at(crate::rules::SEVENTEENTH);
     assert_eq!(has(&runs(&mut state, 4)), (4, 0, ""));
     let placed: proto::Placed = done(borrow(&mut state, "lender", 4));
     assert_eq!(has(&placed), (4, 4, "lender"));
     // Asked again it is as it was.
     let placed: proto::Placed = done(borrow(&mut state, "lender", 4));
     assert_eq!(has(&placed), (4, 4, "lender"));
-    let placed: proto::Placed = done(tell(
-        &mut state,
-        Change::GiveBackProcessors(proto::GiveBackProcessors {
-            machine: "mch_1".into(),
-        }),
-    ));
+    let placed: proto::Placed = done(give_back(&mut state, None));
     assert_eq!(has(&placed), (4, 0, ""));
 }
 
 #[test]
 fn it_borrows_no_more_than_that_and_of_no_worker_that_cannot_lend() {
-    let mut state = at(crate::rules::THIRTEENTH);
+    let mut state = at(crate::rules::SEVENTEENTH);
     runs(&mut state, 4);
     assert_eq!(
         refused(borrow(&mut state, "lender", 5)),
@@ -178,8 +204,62 @@ fn it_borrows_no_more_than_that_and_of_no_worker_that_cannot_lend() {
 }
 
 #[test]
+fn a_machine_borrows_of_as_many_workers_as_it_was_made_for() {
+    let mut state = at(crate::rules::SEVENTEENTH);
+    let made = runs_with(&mut state, 4, Some(2));
+    assert_eq!(made.borrows.expect("room to borrow").lenders, 2);
+    done::<proto::Placed>(borrow(&mut state, "lender", 4));
+    let placed: proto::Placed = done(borrow(&mut state, "another", 2));
+    assert_eq!(all(&placed), [(4, "lender"), (2, "another")]);
+    // Of one it has some of already it has so many from then on.
+    let placed: proto::Placed = done(borrow(&mut state, "lender", 1));
+    assert_eq!(all(&placed), [(1, "lender"), (2, "another")]);
+    let placed: proto::Placed = done(give_back(&mut state, Some("lender")));
+    assert_eq!(all(&placed), [(2, "another")]);
+    done::<proto::Placed>(borrow(&mut state, "lender", 4));
+    let placed: proto::Placed = done(give_back(&mut state, None));
+    assert_eq!(all(&placed), []);
+}
+
+#[test]
+fn and_of_no_more_at_once() {
+    let mut state = at(crate::rules::SEVENTEENTH);
+    runs(&mut state, 4);
+    done::<proto::Placed>(borrow(&mut state, "lender", 2));
+    assert_eq!(
+        refused(borrow(&mut state, "another", 2)),
+        "virtax.machine.NoRoom"
+    );
+    let most = runs_with(&mut at(crate::rules::SEVENTEENTH), 1, Some(9));
+    assert_eq!(most.borrows.expect("room to borrow").lenders, 4);
+}
+
+#[test]
+fn what_it_borrows_of_one_worker_stays_when_another_drains() {
+    use crate::apply::place::{given_to, given_to_walked};
+    let mut state = at(crate::rules::SEVENTEENTH);
+    runs_with(&mut state, 4, Some(2));
+    done::<proto::Placed>(borrow(&mut state, "lender", 2));
+    done::<proto::Placed>(borrow(&mut state, "another", 2));
+    for worker in ["lender", "another"] {
+        assert_eq!(given_to(&state, worker), 1 << 30);
+        assert_eq!(given_to_walked(&state, worker), 1 << 30);
+    }
+    done::<proto::Member>(tell(
+        &mut state,
+        Change::Drain(proto::DrainNode {
+            node: "lender".into(),
+        }),
+    ));
+    let machine = crate::apply::machine_at(&state, "mch_1").expect("it is there");
+    assert_eq!(all(machine), [(2, "another")]);
+    assert_eq!(given_to(&state, "lender"), 0);
+    assert_eq!(given_to(&state, "another"), 1 << 30);
+}
+
+#[test]
 fn a_machine_made_without_room_borrows_nothing() {
-    let mut state = at(crate::rules::THIRTEENTH);
+    let mut state = at(crate::rules::SEVENTEENTH);
     assert_eq!(runs(&mut state, 0).borrows, None);
     assert_eq!(
         refused(borrow(&mut state, "lender", 1)),
@@ -189,7 +269,7 @@ fn a_machine_made_without_room_borrows_nothing() {
 
 #[test]
 fn a_machine_that_moves_to_its_lender_borrows_of_it_no_more() {
-    let mut state = at(crate::rules::THIRTEENTH);
+    let mut state = at(crate::rules::SEVENTEENTH);
     runs(&mut state, 4);
     done::<proto::Placed>(borrow(&mut state, "lender", 2));
     let placed: proto::Placed = done(tell(
@@ -205,7 +285,7 @@ fn a_machine_that_moves_to_its_lender_borrows_of_it_no_more() {
 
 #[test]
 fn a_machine_that_wakes_on_its_lender_borrows_of_it_no_more() {
-    let mut state = at(crate::rules::THIRTEENTH);
+    let mut state = at(crate::rules::SEVENTEENTH);
     runs(&mut state, 4);
     done::<proto::Placed>(borrow(&mut state, "lender", 2));
     done::<proto::Wanted>(tell(
@@ -251,7 +331,7 @@ fn a_machine_that_wakes_on_its_lender_borrows_of_it_no_more() {
 #[test]
 fn what_it_borrows_is_room_the_lender_has_given() {
     use crate::apply::place::{given_to, given_to_walked};
-    let mut state = at(crate::rules::THIRTEENTH);
+    let mut state = at(crate::rules::SEVENTEENTH);
     runs(&mut state, 4);
     let given = |state: &State| {
         let given = given_to(state, "lender");
@@ -261,18 +341,13 @@ fn what_it_borrows_is_room_the_lender_has_given() {
     assert_eq!(given(&state), 0);
     done::<proto::Placed>(borrow(&mut state, "lender", 2));
     assert_eq!(given(&state), 1 << 30);
-    done::<proto::Placed>(tell(
-        &mut state,
-        Change::GiveBackProcessors(proto::GiveBackProcessors {
-            machine: "mch_1".into(),
-        }),
-    ));
+    done::<proto::Placed>(give_back(&mut state, None));
     assert_eq!(given(&state), 0);
 }
 
 #[test]
 fn a_worker_that_drains_lends_nothing_more() {
-    let mut state = at(crate::rules::THIRTEENTH);
+    let mut state = at(crate::rules::SEVENTEENTH);
     runs(&mut state, 4);
     done::<proto::Placed>(borrow(&mut state, "lender", 2));
     let drained: proto::Member = done(tell(
@@ -288,7 +363,7 @@ fn a_worker_that_drains_lends_nothing_more() {
 }
 
 #[test]
-fn below_the_thirteenth_rules_there_is_no_room_and_no_borrowing() {
+fn below_the_seventeenth_rules_there_is_no_room_and_no_borrowing() {
     let mut state = at(crate::rules::TWELFTH);
     assert_eq!(runs(&mut state, 4).borrows, None);
     refused(borrow(&mut state, "lender", 1));

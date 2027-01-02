@@ -6,6 +6,9 @@
 //! allows. Nothing waits for the other host with that lock held, and what is
 //! sent about a page is put on its link in the lock, so that the other host
 //! hears of the page's changes in the order they were made.
+//!
+//! At home a memory may have several links, each to a host that knows of home alone. A page has
+//! one bucket, whichever link it is looked at for, and so all of its accounts change under one lock.
 
 const kernel = @import("kernel.zig");
 const protocol = @import("protocol.zig");
@@ -17,6 +20,7 @@ const Region = @import("Region.zig");
 
 const E = kernel.E;
 const Link = kernel.straddle.Straddle;
+const Teller = kernel.straddle.Teller;
 
 /// A page of a straddling memory, found, with its bucket held.
 const Place = struct {
@@ -37,6 +41,19 @@ const Place = struct {
 
     fn group(place: Place) *Keeping.Group {
         return &kernel.straddle.groups(place.link)[place.offset / 64];
+    }
+
+    /// The same page as home accounts for it with each of the others.
+    fn others(place: Place) Others {
+        const memory = place.region.memory orelse return .{ .at = null, .place = place };
+        return .{ .at = @atomicLoad(?*Link, &memory.straddle, .acquire), .place = place };
+    }
+
+    /// Whether home has the page from all the others so that it can give it this one.
+    fn isFree(place: Place, right: protocol.Right) bool {
+        var all = place.others();
+        while (all.next()) |other| if (!protocol.isFree(other.state().*, right)) return false;
+        return true;
     }
 
     /// A host asks for the page: when it was fetched with another, by or for the other
@@ -66,6 +83,15 @@ const Place = struct {
         const found = place.seen().*;
         const user = kernel.straddle.users(place.link)[found.user];
         return Keeping.keeps(found, user, kernel.straddle.now(), kernel.straddle.holdUs(place.link), sideOf(place.link) == .home);
+    }
+
+    /// The same whichever of the others it came from: a processor at home that waited for the
+    /// page to come from one of them has it before another does.
+    fn keepsFromAll(place: Place) u32 {
+        var most = place.keeps();
+        var all = place.others();
+        while (all.next()) |other| most = @max(most, other.keeps());
+        return most;
     }
 
     /// What is asked of this page by a message about `place`.
@@ -101,6 +127,13 @@ const Place = struct {
         return page;
     }
 
+    /// The page is as home has it: what it is now is kept, to tell what changes in it.
+    fn keep(place: Place) void {
+        const page = (place.held() catch return) orelse return;
+        defer kernel.page.put(page);
+        kernel.straddle.same(place.link, place.offset, page);
+    }
+
     /// Takes the page out of the mappings as `unmap` says. Under the bucket.
     fn unmap(place: Place, what: protocol.Unmap) void {
         switch (what) {
@@ -112,6 +145,12 @@ const Place = struct {
 
     /// The page's bytes are what came, null for zeros.
     fn install(place: Place, own: *Layer, came: ?*kernel.Page) Layer.Error!void {
+        // Zeros in a region with nothing below are no page at all: one held as zeros would
+        // be looked for in every mapping before it is first written.
+        if (came == null and @atomicLoad(*Chain, &place.region.chain, .acquire).depth == 1) {
+            if (kernel.store.take(own.store, place.index)) |page| kernel.page.put(page);
+            return place.region.markReleased(place.index);
+        }
         // The store takes over the reference it is given.
         if (came) |page| kernel.page.get(page);
         if (kernel.store.set(own.store, place.index, came orelse kernel.page.zero()) != 0) {
@@ -127,7 +166,7 @@ const Place = struct {
         const Unmapping = struct {
             place: Place,
 
-            pub fn before(unmapping: @This(), _: *kernel.Page) void {
+            pub fn before(unmapping: @This()) void {
                 unmapping.place.unmap(.everything);
             }
         };
@@ -157,6 +196,18 @@ const Place = struct {
             .bytes => place.install(own, came),
             .marks => if (came) |page| place.mark(page) else {},
         };
+        switch (step.take) {
+            .nothing => {},
+            .bytes => place.seen().marks.differs = false,
+            .marks => {
+                place.seen().marks.differs = true;
+                // Home's copy has marks now that those who read the page beside do not have.
+                var all = place.others();
+                while (all.next()) |other| if (other.state().there != .none) {
+                    other.state().* = protocol.letWalk(other.state().*);
+                };
+            },
+        }
         taken catch |failure| {
             if (going) |page| kernel.page.put(page);
             return failure;
@@ -168,18 +219,29 @@ const Place = struct {
         if (!was.covers(step.page.here)) {
             seen_now.* = Keeping.came(seen_now.*, now, was != .none);
         } else if (!step.page.here.covers(was)) seen_now.* = Keeping.gone(seen_now.*, now, beside);
-        if (was == .write and step.page.here != .write and sideOf(place.link) == .away) kernel.straddle.forget(place.link, place.offset);
+        switch (sideOf(place.link)) {
+            .away => if (was == .write and step.page.here != .write) kernel.straddle.forget(place.link, place.offset),
+            .home => if (step.page.there == .write and place.state().there != .write) kernel.straddle.unsum(place.link, place.offset),
+        }
         @atomicStore(u16, @as(*u16, @ptrCast(place.state())), @bitCast(step.page), .release);
         if (step.send) |message| {
             const kind = if (how.sweeps) sweep else @backingInt(message.kind);
-            kernel.straddle.send(place.link, place.offset, kind, @backingInt(message.right), @backingInt(if (going == null and message.content == .marks) .nothing else message.content), how.also, going);
+            const also = if (protocol.followsSettled(message)) kernel.straddle.toldIn(place.link, place.offset) else how.also;
+            kernel.straddle.send(place.link, place.offset, kind, @backingInt(message.right), @backingInt(if (going == null and message.content == .marks) .nothing else message.content), also, going);
         }
         // Away keeps no memory for what it no longer has. Home keeps its page: the
         // machine's memory there is its own.
         if (step.unmap == .everything and sideOf(place.link) == .away) {
             if (kernel.store.take(own.store, place.index)) |page| kernel.page.put(page);
         }
-        if (step.wake) kernel.straddle.wake(place.link, place.offset);
+        if (step.wake) {
+            kernel.straddle.wake(place.link, place.offset);
+            var all = place.others();
+            while (all.next()) |other| if (other.state().waits) {
+                other.state().waits = false;
+                kernel.straddle.unpark(other.link, other.offset);
+            };
+        }
         if (step.unpark) kernel.straddle.unpark(place.link, place.offset);
         // Owed anew, or still: a page the host itself wrote to while it settled waits
         // for the next settlement.
@@ -207,23 +269,35 @@ const Place = struct {
         @atomicStore(u16, @as(*u16, @ptrCast(place.state())), @bitCast(step.page), .release);
         // It is looked at again at the next settlement.
         if (step.page.changed) kernel.straddle.changed(place.link, place.offset);
-        const message = step.send.?;
-        if (differs) kernel.straddle.send(place.link, place.offset, @backingInt(message.kind), @backingInt(message.right), @backingInt(message.content), 0, copy);
+        defer if (copy) |own| kernel.page.put(own);
+        if (differs) kernel.straddle.tellPage(place.link, place.offset, copy, null);
     }
 
-    /// Does `step` of a page that is copied for the settlement under way: it is still
-    /// what it was when that began, since nothing has written it, or can now.
-    fn copyNow(place: Place, step: protocol.Step) Layer.Error!void {
+    /// Does `step` of a page that is told for the settlement under way: it is still
+    /// what it was when that began, since nothing has written it, or can now. `teller`
+    /// has it go with others.
+    fn copyNow(place: Place, step: protocol.Step, teller: ?*Teller) Layer.Error!void {
         const page = try place.held();
         defer if (page) |found| kernel.page.put(found);
-        var copied: ?*kernel.Page = null;
-        if (page) |found| if (!kernel.page.isZero(found)) {
-            copied = kernel.page.new() orelse return error.OutOfMemory;
-            kernel.page.copy(copied.?, found);
-        };
         @atomicStore(u16, @as(*u16, @ptrCast(place.state())), @bitCast(step.page), .release);
-        const message = step.send.?;
-        kernel.straddle.sendSettled(place.link, place.offset, @backingInt(message.right), @backingInt(message.content), copied);
+        kernel.straddle.tellPage(place.link, place.offset, page, teller);
+    }
+};
+
+/// A page by every link of its memory but one.
+const Others = struct {
+    at: ?*Link,
+    place: Place,
+
+    fn next(others: *Others) ?Place {
+        while (others.at) |link| {
+            others.at = kernel.straddle.next(link);
+            if (link == others.place.link) continue;
+            var other = others.place;
+            other.link = link;
+            return other;
+        }
+        return null;
     }
 };
 
@@ -235,26 +309,45 @@ fn settlingOf(link: *Link) protocol.Settling {
     return @fromBackingInt(@intCast(kernel.straddle.settling(link)));
 }
 
-/// Whether a processor here may use the page now, asked without asking for it.
-pub fn isHere(link: *Link, offset: u64, write: bool) bool {
-    const page: protocol.Page = @bitCast(kernel.straddle.states(link)[offset]);
-    return page.here.covers(if (write) .write else .read);
+/// Whether a processor here may use the page now, asked without asking for it, by any of the
+/// links from `first` on.
+pub fn isHere(first: *Link, offset: u64, write: bool) bool {
+    var at: ?*Link = first;
+    while (at) |link| : (at = kernel.straddle.next(link)) {
+        const page: protocol.Page = @bitCast(kernel.straddle.states(link)[offset]);
+        if (!page.here.covers(if (write) .write else .read)) return false;
+    }
+    return true;
 }
 
 /// What a fault may do with a page of a straddling memory.
-pub const Allowed = enum {
+pub const Allowed = union(enum) {
     /// Map it.
     now,
-    /// Nothing until the other host has answered: it has been asked.
-    later,
+    /// Nothing until the other host that this link leads to has answered: it has been asked.
+    later: *Link,
     /// Nothing: the other host is gone, and it had the page.
     never,
 };
 
 /// Asks whether a processor here may use the page now, and asks the other host
-/// for it when it may not. A walker may write its marks into a page this host may
-/// only read. Under the page's bucket.
-pub fn allow(link: *Link, region: *Region, offset: u64, index: u64, write: bool, walker: bool) Allowed {
+/// for it when it may not: every other one that has it, by the links from `first` on. A walker
+/// may write its marks into a page this host may only read. Under the page's bucket.
+pub fn allow(first: *Link, region: *Region, offset: u64, index: u64, write: bool, walker: bool) Allowed {
+    var waits: ?*Link = null;
+    var at: ?*Link = first;
+    while (at) |link| : (at = kernel.straddle.next(link)) switch (allowBy(link, region, offset, index, write, walker)) {
+        .now => {},
+        .never => return .never,
+        // Who faults waits for one of them, and comes back for the others.
+        .later => if (waits == null) {
+            waits = link;
+        } else kernel.straddle.pumpSoon(link, offset),
+    };
+    return if (waits) |link| .{ .later = link } else .now;
+}
+
+fn allowBy(link: *Link, region: *Region, offset: u64, index: u64, write: bool, walker: bool) enum { now, later, never } {
     const place: Place = .{ .link = link, .region = region, .offset = offset, .index = index };
     const page = place.state().*;
     const side = sideOf(link);
@@ -270,9 +363,10 @@ pub fn allow(link: *Link, region: *Region, offset: u64, index: u64, write: bool,
             // It goes once the settlement is whole, and is asked for again then.
             if (page.leaves) return if (kernel.straddle.isBroken(link)) .never else .later;
             if (!page.changed) {
+                if (!page.walked and !seen.marks.differs) place.keep();
                 const step = protocol.letWrite(place.state().*);
-                // With no memory for the copy the write waits, and tries again.
-                if (step.send != null) place.copyNow(step) catch return .later else place.state().* = step.page;
+                // When its bytes cannot be had the write waits, and tries again.
+                if (step.send != null) place.copyNow(step, null) catch return .later else place.state().* = step.page;
                 if (settlingOf(link) != .never) kernel.straddle.changed(link, offset);
             }
         }
@@ -401,7 +495,7 @@ fn giveBeside(place: Place, right: protocol.Right, has: bool) u64 {
         const page = near.state().*;
         if (page.asked != .none or page.there.covers(right) or (has and page.there == .none)) continue;
         if (wrong) {
-            if (page.here != .none and near.seen().marks.beside) {
+            if (page.here != .none and near.seen().marks.beside and near.isFree(right)) {
                 given |= bitOf(near.slot());
                 kernel.straddle.gaveBeside(place.link);
             }
@@ -414,7 +508,7 @@ fn giveBeside(place: Place, right: protocol.Right, has: bool) u64 {
             .elsewhere => continue,
         };
         if (!untouched and left == 0) continue;
-        if (near.keeps() != 0 or !Keeping.goesBeside(near.seen().*, now)) continue;
+        if (near.keepsFromAll() != 0 or !Keeping.goesBeside(near.seen().*, now) or !near.isFree(right)) continue;
         if (!untouched) left -= 1;
         given |= bitOf(near.slot());
         kernel.straddle.gaveBeside(place.link);
@@ -489,10 +583,26 @@ export fn virtax_straddle_arrived(memory: *Memory, link: *Link, offset: u64, kin
     return 0;
 }
 
+/// Away asks for a page that another has more of than it may keep: home has it back from there
+/// first, and the ask arrives again then.
+fn waitForOthers(place: Place, right: protocol.Right) Layer.Error!void {
+    var all = place.others();
+    while (all.next()) |other| {
+        const step = protocol.need(.home, other.state().*, right) orelse continue;
+        // Home goes on without one that is lost once it has gathered what it knows.
+        const beside: Beside = if (step.send != null) takeBeside(other, right) else .{};
+        try other.do(step, null, .{ .also = beside.which, .sweeps = beside.sweeps });
+        kernel.straddle.pumpSoon(other.link, other.offset);
+    }
+    place.state().waits = true;
+    kernel.straddle.park(place.link, place.offset, @backingInt(right));
+}
+
 /// Away asks home for a page.
 fn wasAsked(place: Place, message: protocol.Message) Layer.Error!void {
-    const held = place.keeps();
+    const held = place.keepsFromAll();
     if (held != 0) return kernel.straddle.later(place.link, place.offset, @backingInt(message.kind), @backingInt(message.right), held);
+    if (!place.isFree(message.right)) return waitForOthers(place, message.right);
     if (place.state().here != .none) place.judge(kernel.straddle.now());
     const step = protocol.arrived(place.state().*, message, settlingOf(place.link));
     const own = bitOf(place.slot());
@@ -522,6 +632,7 @@ fn areTaken(place: Place, asked: protocol.Message, which: u64, sweeps: bool) Lay
     var writes: u64 = 0;
     var neither: u64 = 0;
     const settling = settlingOf(place.link);
+    lookAt(place, asked, which, sweeps, settling);
     var at: u32 = 0;
     while (at < 64) : (at += 1) if (which & bitOf(at) != 0) {
         const near = place.another(@intCast(at)) orelse continue;
@@ -541,6 +652,28 @@ fn areTaken(place: Place, asked: protocol.Message, which: u64, sweeps: bool) Lay
     while (at < 64) : (at += 1) if ((everything | writes | neither) & bitOf(at) != 0) {
         const near = place.another(@intCast(at)) orelse continue;
         try near.do(near.answers(near.isAsked(place, asked, sweeps), settling), null, .{ .unmapped = true });
+    };
+}
+
+/// Away looks which of the pages home asks for did not change since home had them last:
+/// those go at once, and need no settlement. First no program here can write them.
+fn lookAt(place: Place, asked: protocol.Message, which: u64, sweeps: bool, settling: protocol.Settling) void {
+    var looked: u64 = 0;
+    var at: u32 = 0;
+    while (at < 64) : (at += 1) if (which & bitOf(at) != 0) {
+        const near = place.another(@intCast(at)) orelse continue;
+        if (near.isAsked(place, asked, sweeps).kind != .take or near.keeps() != 0) continue;
+        if (protocol.look(near.state().*, settling)) |step| if (step.unmap == .writes) {
+            looked |= bitOf(at);
+        };
+    };
+    _ = unmapAll(place, looked, .writes);
+    at = 0;
+    while (at < 64) : (at += 1) if (looked & bitOf(at) != 0) {
+        const near = place.another(@intCast(at)) orelse continue;
+        const page = (near.held() catch continue) orelse continue;
+        defer kernel.page.put(page);
+        if (kernel.straddle.isTold(near.link, near.offset, page)) near.state().* = protocol.asTold(near.state().*);
     };
 }
 
@@ -591,14 +724,16 @@ export fn virtax_memory_settle(memory: *Memory) callconv(.c) void {
     memory.waitForFaults();
 }
 
-/// The memory lies on two hosts from now on, as `link` accounts for it: every
-/// page is home's at first. Refused while it does already.
+/// The memory lies on the host that `link` leads to too from now on, as that accounts for it:
+/// every page is home's at first. Refused while it lies on another already, but at home.
 export fn virtax_straddle_begin(memory: *Memory, link: *Link) callconv(.c) c_int {
     kernel.lock.hold();
     defer kernel.lock.release();
-    if (@atomicLoad(?*Link, &memory.straddle, .acquire) != null) return -E.BUSY;
+    const before = @atomicLoad(?*Link, &memory.straddle, .acquire);
+    if (before) |other| if (sideOf(other) == .away or sideOf(link) == .away) return -E.BUSY;
     const first: protocol.Page = if (sideOf(link) == .home) .at_home else .away_at_first;
     @memset(kernel.straddle.states(link)[0..memory.pages], @bitCast(first));
+    kernel.straddle.setNext(link, before);
     @atomicStore(?*Link, &memory.straddle, link, .release);
     memory.waitForFaults();
     // What this host mapped of a memory that is another's must be asked for. At
@@ -608,12 +743,22 @@ export fn virtax_straddle_begin(memory: *Memory, link: *Link) callconv(.c) c_int
     return 0;
 }
 
-/// The memory is this host's alone again. Returns once no fault looks at `link`.
-export fn virtax_straddle_end(memory: *Memory) callconv(.c) void {
+/// The memory lies on the host that `link` leads to no more. Returns once no fault looks at
+/// `link`.
+export fn virtax_straddle_end(memory: *Memory, link: *Link) callconv(.c) void {
     kernel.lock.hold();
     defer kernel.lock.release();
-    @atomicStore(?*Link, &memory.straddle, null, .release);
+    var at = @atomicLoad(?*Link, &memory.straddle, .acquire);
+    if (at == link) {
+        @atomicStore(?*Link, &memory.straddle, kernel.straddle.next(link), .release);
+    } else while (at) |before| : (at = kernel.straddle.next(before)) if (kernel.straddle.next(before) == link) {
+        kernel.straddle.setNext(before, kernel.straddle.next(link));
+        break;
+    };
     memory.waitForFaults();
+    // What the others asked for and waited for it to give up is home's to give now.
+    at = @atomicLoad(?*Link, &memory.straddle, .acquire);
+    while (at) |other| : (at = kernel.straddle.next(other)) kernel.straddle.unparkAll(other);
 }
 
 /// Away gives back every page it has, the machine no longer running on it: those
@@ -771,31 +916,39 @@ export fn virtax_straddle_close_owed(memory: *Memory, link: *Link, offset: u64) 
     if (!page.owed or !page.open) return 0;
     const step = protocol.settle(page, .closed) orelse return 0;
     if (page.keeps == .none) region.zapOne(index, page.walked) else region.protectRun(index, 1);
-    place.copyNow(step) catch |failure| return failed(failure);
+    place.copyNow(step, null) catch |failure| return failed(failure);
     return 0;
 }
 
-/// Copies and sends a page the machine's processors wrote, none of them running. One
-/// that is this host's no more, or is protected already, went with its bytes.
-export fn virtax_straddle_copy_logged(memory: *Memory, link: *Link, offset: u64) callconv(.c) c_int {
-    var index: u64 = 0;
-    const region = memory.locate(offset, &index) orelse return -E.INVAL;
-    const place: Place = .{ .link = link, .region = region, .offset = offset, .index = index };
-    const bucket = Region.bucketOf(index);
+/// Tells home of those pages of the group at `first` that the machine's processors wrote,
+/// a bit of `which` for each, none of them running. One that is this host's no more, or is
+/// protected already, went with its bytes.
+export fn virtax_straddle_tell_logged(memory: *Memory, link: *Link, first: u64, which: u64, teller: *Teller) callconv(.c) c_int {
+    var from: u64 = 0;
+    const region = memory.locate(first, &from) orelse return -E.INVAL;
+    const bucket = Region.bucketOf(from);
     kernel.lock.holdBucket(region.table, bucket);
     defer kernel.lock.releaseBucket(region.table, bucket);
-    const page = place.state().*;
-    if (page.here != .write or !page.open) return 0;
-    const step = protocol.settle(page, .open) orelse return 0;
-    // Home has asked for it since the others that it waits for were closed.
-    if (!step.page.open) region.protectRun(index, 1);
-    place.copyNow(step) catch |failure| return failed(failure);
+    var left = which;
+    while (left != 0) : (left &= left - 1) {
+        const index = from + @ctz(left);
+        if (index >= region.pages) return -E.INVAL;
+        const next = left & left - 1;
+        if (next != 0) kernel.straddle.soon(link, first + @ctz(next));
+        const place: Place = .{ .link = link, .region = region, .offset = first + @ctz(left), .index = index };
+        const page = place.state().*;
+        if (page.here != .write or !page.open) continue;
+        const step = protocol.settle(page, .open) orelse continue;
+        // Home has asked for it since the others that it waits for were closed.
+        if (!step.page.open) region.protectRun(index, 1);
+        place.copyNow(step, teller) catch |failure| return failed(failure);
+    }
     return 0;
 }
 
 /// Copies and sends what is not yet of the group's pages that are of the settlement
 /// under way, the machine's processors running again.
-export fn virtax_straddle_copy_group(memory: *Memory, link: *Link, first: u64) callconv(.c) c_int {
+export fn virtax_straddle_copy_group(memory: *Memory, link: *Link, first: u64, teller: *Teller) callconv(.c) c_int {
     var from: u64 = 0;
     const region = memory.locate(first, &from) orelse return -E.INVAL;
     const bucket = Region.bucketOf(from);
@@ -804,7 +957,7 @@ export fn virtax_straddle_copy_group(memory: *Memory, link: *Link, first: u64) c
     for (from..@min(from + 64, region.pages)) |index| {
         const place: Place = .{ .link = link, .region = region, .offset = region.firstPage() + index, .index = index };
         const step = protocol.copy(place.state().*) orelse continue;
-        place.copyNow(step) catch |failure| return failed(failure);
+        place.copyNow(step, teller) catch |failure| return failed(failure);
     }
     return 0;
 }
@@ -870,31 +1023,62 @@ export fn virtax_straddle_take_settled(memory: *Memory, link: *Link, offset: u64
 
 /// The same of a page told by what changed in it since it last settled: made in home's
 /// own copy, where nobody else has that, since nothing maps it while the page is away's.
-export fn virtax_straddle_take_changes(memory: *Memory, link: *Link, offset: u64, changed: [*]const u64) callconv(.c) c_int {
+export fn virtax_straddle_take_changes(memory: *Memory, link: *Link, offset: u64, told: *const anyopaque) callconv(.c) c_int {
+    return takeInPlace(memory, link, offset, .{ .changes = told });
+}
+
+/// The same of a page told whole.
+export fn virtax_straddle_take_bytes(memory: *Memory, link: *Link, offset: u64, bytes: *const anyopaque) callconv(.c) c_int {
+    return takeInPlace(memory, link, offset, .{ .bytes = bytes });
+}
+
+/// The same of a page that was zeros, told by what is not.
+export fn virtax_straddle_take_words(memory: *Memory, link: *Link, offset: u64, told: *const anyopaque) callconv(.c) c_int {
+    return takeInPlace(memory, link, offset, .{ .words = told });
+}
+
+const Told = union(enum) { changes: *const anyopaque, words: *const anyopaque, bytes: *const anyopaque };
+
+fn takeInPlace(memory: *Memory, link: *Link, offset: u64, told: Told) c_int {
     var index: u64 = 0;
     const region = memory.locate(offset, &index) orelse return -E.INVAL;
     const place: Place = .{ .link = link, .region = region, .offset = offset, .index = index };
     const bucket = Region.bucketOf(index);
     kernel.lock.holdBucket(region.table, bucket);
     defer kernel.lock.releaseBucket(region.table, bucket);
+    // Only a page that is away's to write can have changed there.
     if (place.state().here != .none) return -E.INVAL;
     const own = @atomicLoad(*Chain, &region.chain, .acquire).top();
     if (kernel.store.get(own.store, index)) |page| if (page != kernel.page.zero() and kernel.page.isOnlyHeld(page)) {
-        kernel.straddle.change(page, changed);
+        switch (told) {
+            .changes, .words => |changes| kernel.straddle.change(page, changes),
+            .bytes => |bytes| kernel.page.fill(page, bytes),
+        }
         region.markReleased(index);
         return 0;
     };
-    const before = (place.held() catch |failure| return failed(failure)) orelse return -E.INVAL;
-    defer kernel.page.put(before);
-    const page = kernel.page.new() orelse return -E.NOMEM;
+    const page = switch (told) {
+        .bytes => |bytes| kernel.page.of(bytes) orelse return -E.NOMEM,
+        .words => |words| made: {
+            const page = kernel.page.new() orelse return -E.NOMEM;
+            kernel.straddle.change(page, words);
+            break :made page;
+        },
+        .changes => |changes| changed: {
+            const before = (place.held() catch |failure| return failed(failure)) orelse return -E.INVAL;
+            defer kernel.page.put(before);
+            const page = kernel.page.new() orelse return -E.NOMEM;
+            kernel.page.copy(page, before);
+            kernel.straddle.change(page, changes);
+            break :changed page;
+        },
+    };
     defer kernel.page.put(page);
-    kernel.page.copy(page, before);
-    kernel.straddle.change(page, changed);
     place.install(own, page) catch return -E.NOMEM;
     return 0;
 }
 
-/// Whether the memory lies on two hosts now: then nothing but its faults may
+/// Whether the memory lies on other hosts too now: then nothing but its faults may
 /// read or change its pages.
 pub fn isOn(memory: ?*Memory) bool {
     const found = memory orelse return false;
@@ -903,7 +1087,10 @@ pub fn isOn(memory: ?*Memory) bool {
 
 /// Whether a page may be given back to the host: only one that is all here.
 pub fn mayRelease(memory: *Memory, offset: u64) bool {
-    const link = @atomicLoad(?*Link, &memory.straddle, .acquire) orelse return true;
-    const page: protocol.Page = @bitCast(kernel.straddle.states(link)[offset]);
-    return page.here == .write and page.asked == .none;
+    var at = @atomicLoad(?*Link, &memory.straddle, .acquire);
+    while (at) |link| : (at = kernel.straddle.next(link)) {
+        const page: protocol.Page = @bitCast(kernel.straddle.states(link)[offset]);
+        if (page.here != .write or page.asked != .none) return false;
+    }
+    return true;
 }

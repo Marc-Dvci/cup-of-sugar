@@ -10,23 +10,30 @@
 //! borrowed processor asks of them is done there ([`home`]). The machine's
 //! clock says the same on both ([`clock`]). It outlives the lender, which may be
 //! lost at any moment ([`settle`]).
+//!
+//! Several servers may lend to a machine at once. Each knows of its home alone: to it,
+//! every processor it does not have is at home. What one's processors send another's goes by
+//! home, where the stand-in of each catches it, and a page goes from one to another by home's
+//! memory. So each is borrowed of, given back to and lost by itself: a [`home::Home`] for each.
 
 pub mod away;
 pub mod between;
 pub mod clock;
 pub mod home;
 mod joint;
+mod sealed;
 mod settle;
 pub mod stand_in;
 mod stolen;
 pub mod wire;
 pub mod written;
 
-use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use sealed::Place;
 use virtax_host_module::Across;
 use zerocopy::FromBytes;
 
@@ -52,7 +59,7 @@ pub struct How {
 impl Default for How {
     fn default() -> Self {
         Self {
-            links: 5,
+            links: 9,
             hold: Duration::from_micros(50),
             spin: Duration::from_micros(50),
             ahead: 63,
@@ -63,9 +70,10 @@ impl Default for How {
 }
 
 impl How {
-    fn across(&self, home: bool) -> Across {
+    fn across(&self, home: bool, lender: u8) -> Across {
         Across {
             home,
+            lender: lender.into(),
             hold: self.hold,
             spin: self.spin,
             ahead: self.ahead,
@@ -83,18 +91,20 @@ fn read<T: FromBytes>(bytes: &[u8], what: &str) -> anyhow::Result<T> {
 const COMES_IN: Duration = Duration::from_secs(5);
 
 /// Home comes to the lender at `address`: the connection the vmms talk on, and
-/// `links` for the memory. Each begins with the secret and which one it is.
+/// `links` for the memory, each sealed ([`sealed`]).
 fn come(
     address: SocketAddr,
     secret: &Secret,
     links: u8,
 ) -> anyhow::Result<(TcpStream, Vec<TcpStream>)> {
     let connection = |which: u8| -> anyhow::Result<TcpStream> {
-        let mut stream = TcpStream::connect_timeout(&address, COMES_IN)
+        let stream = TcpStream::connect_timeout(&address, COMES_IN)
             .with_context(|| format!("cannot reach the lending server at {address}"))?;
         stream.set_nodelay(true)?;
-        stream.write_all(secret)?;
-        stream.write_all(&[which, links])?;
+        stream.set_read_timeout(Some(COMES_IN))?;
+        let stream = sealed::come(stream, secret, Place { which, links })
+            .context("the lending server does not let the machine in")?;
+        stream.set_read_timeout(None)?;
         Ok(stream)
     };
     let talk = connection(0)?;
@@ -102,28 +112,42 @@ fn come(
     Ok((talk, links))
 }
 
+/// How many may be shown in at once.
+const AT_THE_DOOR: usize = 64;
+
 /// The lender lets home in: as [`come`] says it. Whoever does not know the secret
-/// is turned away, and home still waited for until `until`.
+/// is turned away, and home still waited for until `until`. Each is heard by itself: one
+/// that says nothing holds up no other.
 fn welcome(
     listener: &TcpListener,
     secret: &Secret,
     until: Instant,
 ) -> anyhow::Result<(TcpStream, Vec<TcpStream>)> {
     listener.set_nonblocking(true)?;
+    let secret = Arc::new(*secret);
+    let (shown_in, known) = mpsc::channel();
     let mut come: Vec<Option<TcpStream>> = Vec::new();
     loop {
-        match listener.accept() {
-            Ok((stream, from)) => match let_in(stream, secret) {
-                Ok((stream, which, links)) => {
-                    come.resize_with(usize::from(links) + 1, || None);
-                    if let Some(slot) = come.get_mut(usize::from(which)) {
-                        *slot = Some(stream);
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(%from, error = format!("{error:#}"), "a stranger is turned away");
-                }
-            },
+        let accepted = match Arc::strong_count(&secret) <= AT_THE_DOOR {
+            true => listener.accept(),
+            false => Err(std::io::ErrorKind::WouldBlock.into()),
+        };
+        match accepted {
+            Ok((stream, from)) => {
+                let (secret, shown_in) = (secret.clone(), shown_in.clone());
+                std::thread::Builder::new()
+                    .name("virtax-let-in".into())
+                    .spawn(move || match let_in(stream, &secret) {
+                        Ok(one) => {
+                            let _ = shown_in.send(one);
+                        }
+                        Err(error) => tracing::warn!(
+                            %from,
+                            error = format!("{error:#}"),
+                            "a stranger is turned away"
+                        ),
+                    })?;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 anyhow::ensure!(
                     Instant::now() < until,
@@ -133,6 +157,12 @@ fn welcome(
             }
             Err(error) => return Err(error).context("cannot wait for a machine"),
         }
+        for (stream, Place { which, links }) in known.try_iter() {
+            come.resize_with(usize::from(links) + 1, || None);
+            if let Some(slot) = come.get_mut(usize::from(which)) {
+                *slot = Some(stream);
+            }
+        }
         if come.len() > 1 && come.iter().all(Option::is_some) {
             let mut all = come.into_iter().flatten();
             let talk = all.next().context("the vmms' own connection")?;
@@ -141,26 +171,23 @@ fn welcome(
     }
 }
 
-fn let_in(mut stream: TcpStream, secret: &Secret) -> anyhow::Result<(TcpStream, u8, u8)> {
+fn let_in(stream: TcpStream, secret: &Secret) -> anyhow::Result<(TcpStream, Place)> {
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(COMES_IN))?;
-    let mut said = [0; 34];
-    stream.read_exact(&mut said)?;
-    let differs = said[..32]
-        .iter()
-        .zip(secret)
-        .fold(0, |differs, (a, b)| differs | (a ^ b));
-    anyhow::ensure!(differs == 0, "it does not know the secret");
+    let (stream, place) = sealed::let_in(stream, secret)?;
     stream.set_read_timeout(None)?;
-    Ok((stream, said[32], said[33]))
+    Ok((stream, place))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+
     use super::*;
 
     #[test]
+    #[ignore = "needs the kernel's module tls"]
     fn home_is_let_in_with_each_connection_in_its_place_and_a_stranger_is_not() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -184,6 +211,9 @@ mod tests {
         assert_eq!(first(&mut talk), 100);
         let found: Vec<u8> = links.into_iter().map(|mut link| first(&mut link)).collect();
         assert_eq!(found, [1, 2, 3]);
+        // It was heard all along, held up nobody, and does not know what it is asked.
+        stranger.read_exact(&mut [0; 64]).unwrap();
+        stranger.write_all(&[8; 32]).unwrap();
         assert_eq!(stranger.read(&mut [0]).unwrap_or(0), 0, "it is turned away");
     }
 

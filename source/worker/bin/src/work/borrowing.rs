@@ -1,13 +1,14 @@
-//! The processors a machine borrows of another worker (cluster.proto's Borrows),
-//! by both workers: the one the machine is on has its vmm borrow what the cluster
-//! wants it to, and the other lends it a spare vmm and an empty memory of the
+//! The processors a machine borrows of other workers (cluster.proto's Borrows),
+//! by both sides: the worker the machine is on has its vmm borrow what the cluster
+//! wants it to, and each of the others lends it a spare vmm and an empty memory of the
 //! machine's size, for as long as the machine is there.
 //!
 //! The vmm outlives a lender that is lost, and the machine with it. It also gives
 //! back what it borrowed before the machine is paused or captured. So this worker
-//! watches what its vmm borrows, and asks for the processors again until the lender
-//! gives them.
+//! watches what its vmm borrows, and asks for the processors again until each lender
+//! gives them. What is asked of one lender does not touch what another lends.
 
+use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use super::{Hand, HeldRegion, Shared, caught_up, fresh, guard, refused, seen_now
 use crate::cluster::Cluster;
 use crate::names::{MachineId, MemoryLayerName, NodeName};
 use crate::proto as wire;
-use crate::state::{Borrows, Machine, Phase};
+use crate::state::{Loan, Machine, Phase};
 use crate::vmm::Processes;
 
 /// How long the other worker has to say where it waits, and how long the vmm has
@@ -38,22 +39,42 @@ const ASKS_AGAIN: Duration = Duration::from_secs(5);
 /// What the machine's vmm was last asked to borrow, and when it was looked at.
 #[derive(Debug, Default)]
 pub(super) struct Borrowed {
-    asked: Option<Borrows>,
+    asked: Vec<Loan>,
     looked: Option<Instant>,
-    /// When a lending last failed, and why: said until one goes through.
-    failed: Option<(Instant, String)>,
-    /// The task that watches the vmm while it is to borrow, which ends with this.
-    watched: Option<tokio_util::sync::DropGuard>,
+    /// When a worker's lending last failed, and why: said until one goes through.
+    failed: BTreeMap<NodeName, (Instant, String)>,
+    /// The task that watches the vmm while it is to borrow, which ends with this, and of how
+    /// many workers it is to then.
+    watched: Option<(usize, tokio_util::sync::DropGuard)>,
+}
+
+impl Borrowed {
+    /// Why this worker's lending failed, if that was only just.
+    fn failed_lately(&self, from: &NodeName) -> Option<&String> {
+        let (at, why) = self.failed.get(from)?;
+        (at.elapsed() < ASKS_AGAIN).then_some(why)
+    }
 }
 
 /// What the machine is to borrow now: nothing while it moves, whose pages are all to
 /// be on the worker it leaves.
-fn wants(wanted: &Machine) -> Option<&Borrows> {
+fn wants(wanted: &Machine) -> Vec<Loan> {
     wanted
         .borrows
-        .as_ref()
-        .filter(|borrows| borrows.cpus > 0)
+        .iter()
         .filter(|_| wanted.moving.is_none() && wanted.wanted == Phase::Running)
+        .flat_map(|borrows| borrows.loans.iter().cloned())
+        .collect()
+}
+
+/// Whether the vmm, which borrows `now`, has of this worker what is wanted, for what it was
+/// `asked`: a worker started again finds its vmm as it left it, and does not know how that was.
+fn has(now: &[vmm::straddling::Loan], asked: &[Loan], wants: &Loan) -> bool {
+    now.iter()
+        .any(|has| has.from == wants.from.0 && has.processors.len() as u32 == wants.cpus)
+        && asked
+            .iter()
+            .all(|asked| asked.from != wants.from || asked == wants)
 }
 
 fn secret() -> anyhow::Result<Vec<u8>> {
@@ -75,22 +96,25 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if wanted.borrows.is_none() {
             return Ok(None);
         }
-        let wants = wants(wanted).cloned();
+        let wants = wants(wanted);
         let Some(running) = self.running.as_mut() else {
             return Ok(None);
         };
-        let lately = |at: Option<Instant>, within| at.is_some_and(|at| at.elapsed() < within);
         let borrowed = &running.altered.borrowed;
-        let as_asked = borrowed.asked == wants;
-        if as_asked && lately(borrowed.looked, LOOKS_AGAIN) {
+        let asked = borrowed.asked.clone();
+        let missing = || wants.iter().filter(|loan| !asked.contains(loan));
+        let as_asked = asked.len() == wants.len() && missing().next().is_none();
+        if as_asked && borrowed.looked.is_some_and(|at| at.elapsed() < LOOKS_AGAIN) {
             return Ok(None);
         }
-        if !as_asked
-            && wants.is_some()
-            && let Some((at, why)) = &borrowed.failed
-            && lately(Some(*at), ASKS_AGAIN)
+        // Nothing is left to do but what failed a moment ago.
+        if asked.iter().all(|loan| wants.contains(loan))
+            && let Some(why) = missing()
+                .map(|loan| borrowed.failed_lately(&loan.from).cloned())
+                .collect::<Option<Vec<_>>>()
+                .filter(|why| !why.is_empty())
         {
-            return Ok(Some(why.clone()));
+            return Ok(Some(why.join("; ")));
         }
         let mut orders = running.orders.clone();
         let now = orders
@@ -98,71 +122,88 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .await
             .map_err(refused("say what the machine borrows"))?
             .into_inner()
-            .borrowed;
-        // A worker started again finds its vmm as it left it: from whom it borrows it
-        // does not say, and is taken for right when it is as many.
-        let right = match &wants {
-            None => now.is_empty(),
-            Some(wants) => {
-                now.len() as u32 == wants.cpus
-                    && borrowed.asked.as_ref().is_none_or(|asked| asked == wants)
+            .loans;
+        let (right, wrong): (Vec<Loan>, Vec<Loan>) = wants
+            .iter()
+            .cloned()
+            .partition(|loan| has(&now, &asked, loan));
+        running.altered.borrowed.looked = Some(Instant::now());
+        running.altered.borrowed.asked.clone_from(&right);
+        running
+            .altered
+            .borrowed
+            .failed
+            .retain(|from, _| wrong.iter().any(|loan| loan.from == *from));
+        for loan in &now {
+            if right.iter().any(|right| right.from.0 == loan.from) {
+                continue;
             }
-        };
-        running.altered.borrowed = Borrowed {
-            asked: right.then(|| wants.clone()).flatten(),
-            looked: Some(Instant::now()),
-            failed: None,
-            watched: running
-                .altered
-                .borrowed
-                .watched
-                .take()
-                .filter(|_| wants.is_some()),
-        };
-        if right {
-            // The vmm of a worker started again is watched from here on.
-            if wants.is_some() && running.altered.borrowed.watched.is_none() {
-                let watched = self.watch(orders);
-                if let Some(running) = self.running.as_mut() {
-                    running.altered.borrowed.watched = Some(watched);
-                }
-            }
-            return Ok(None);
-        }
-        if !now.is_empty() {
-            tracing::info!(%id, processors = ?now, "the machine gives back the processors it borrowed");
+            tracing::info!(%id, processors = ?loan.processors, from = loan.from, "the machine gives back the processors it borrowed");
             orders
-                .give_back(vmm::GiveBackRequest {})
+                .give_back(vmm::GiveBackRequest {
+                    from: Some(loan.from.clone()),
+                })
                 .await
                 .map_err(refused("give back the processors it borrowed"))?;
         }
-        let Some(wants) = wants else {
-            return Ok(None);
-        };
-        let done = self
-            .borrow_from(id, wanted, &wants, &mut orders)
-            .await
-            .with_context(|| {
-                format!(
-                    "it does not borrow {} processors of {} yet",
-                    wants.cpus, wants.from
-                )
-            });
-        let watched = done.is_ok().then(|| self.watch(orders));
-        if let Some(running) = self.running.as_mut() {
-            let borrowed = &mut running.altered.borrowed;
-            borrowed.watched = watched.or_else(|| borrowed.watched.take());
-            match &done {
-                Ok(()) => borrowed.asked = Some(wants.clone()),
-                Err(error) => borrowed.failed = Some((Instant::now(), format!("{error:#}"))),
+        let mut whole = Ok(None);
+        for loan in wrong {
+            let borrowed = self
+                .running
+                .as_ref()
+                .map(|running| &running.altered.borrowed);
+            if let Some(why) = borrowed.and_then(|borrowed| borrowed.failed_lately(&loan.from)) {
+                whole = whole.map(|_: Option<String>| Some(why.clone()));
+                continue;
+            }
+            let done = self
+                .borrow_from(id, wanted, &loan, &mut orders)
+                .await
+                .with_context(|| {
+                    format!(
+                        "it does not borrow {} processors of {} yet",
+                        loan.cpus, loan.from
+                    )
+                });
+            if let Some(running) = self.running.as_mut() {
+                let borrowed = &mut running.altered.borrowed;
+                match &done {
+                    Ok(()) => {
+                        borrowed.failed.remove(&loan.from);
+                        borrowed.asked.push(loan);
+                    }
+                    Err(error) => {
+                        let why = (Instant::now(), format!("{error:#}"));
+                        borrowed.failed.insert(loan.from, why);
+                    }
+                }
+            }
+            if let Err(error) = done {
+                whole = whole.and(Err(error));
             }
         }
-        done.map(|()| None)
+        // The vmm of a worker started again is watched from here on too.
+        let many = self
+            .running
+            .as_ref()
+            .map_or(0, |running| running.altered.borrowed.asked.len());
+        let watched = self
+            .running
+            .as_ref()
+            .and_then(|running| running.altered.borrowed.watched.as_ref())
+            .map_or(0, |(many, _)| *many);
+        if watched != many {
+            let watched = (many > 0).then(|| (many, self.watch(orders, many)));
+            if let Some(running) = self.running.as_mut() {
+                running.altered.borrowed.watched = watched;
+            }
+        }
+        whole
     }
 
-    /// Wakes the work when the vmm borrows nothing, though it is to: at once, then less
-    /// and less often while that stays so.
-    fn watch(&self, mut orders: crate::vmm::Orders) -> tokio_util::sync::DropGuard {
+    /// Wakes the work when the vmm borrows of fewer workers than it is to, `many`: at once, then
+    /// less and less often while that stays so.
+    fn watch(&self, mut orders: crate::vmm::Orders, many: usize) -> tokio_util::sync::DropGuard {
         let ends = tokio_util::sync::CancellationToken::new();
         let (ended, wake) = (ends.clone(), self.wake.clone());
         tokio::spawn(async move {
@@ -171,7 +212,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 loop {
                     tokio::time::sleep(again).await;
                     match orders.crossings(vmm::CrossingsRequest {}).await {
-                        Ok(now) if now.get_ref().borrowed.is_empty() => {
+                        Ok(now) if now.get_ref().loans.len() < many => {
                             if wake.send(()).is_err() {
                                 return;
                             }
@@ -195,7 +236,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         &self,
         id: &MachineId,
         wanted: &Machine,
-        wants: &Borrows,
+        wants: &Loan,
         orders: &mut crate::vmm::Orders,
     ) -> anyhow::Result<()> {
         let mut peer = self
@@ -231,6 +272,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             secret,
             processors: wants.cpus,
             unsettled: wants.unguarded,
+            from: wants.from.0.clone(),
         };
         let borrowed = tokio::time::timeout(BORROWING, orders.borrow(borrow))
             .await
@@ -238,7 +280,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .map_err(refused("borrow processors"))?
             .into_inner()
             .borrowed;
-        tracing::info!(%id, processors = ?borrowed, from = %wants.from, "the machine runs on another worker's processors too");
+        tracing::info!(%id, all_borrowed = ?borrowed, from = %wants.from, "the machine runs on another worker's processors too");
         Ok(())
     }
 
@@ -247,14 +289,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let Some(running) = self.running.as_mut() else {
             return Ok(());
         };
-        if running.altered.borrowed.asked.take().is_none() {
+        if std::mem::take(&mut running.altered.borrowed.asked).is_empty() {
             return Ok(());
         }
         running.altered.borrowed.looked = None;
         tracing::info!(%id, "the machine gives back the processors it borrowed before it moves");
         running
             .orders
-            .give_back(vmm::GiveBackRequest {})
+            .give_back(vmm::GiveBackRequest { from: None })
             .await
             .map_err(refused("give back the processors it borrowed"))?;
         Ok(())
@@ -279,7 +321,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let state = self.parts.cluster.state();
         let agreed = state.machines.get(&id).is_some_and(|machine| {
             machine.on.as_ref() == Some(&from)
-                && wants(machine).is_some_and(|borrows| borrows.from == self.node())
+                && wants(machine).iter().any(|loan| loan.from == self.node())
         });
         ensure!(
             agreed,
@@ -370,32 +412,61 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 mod tests {
     use super::*;
 
-    fn machine(borrows: Option<Borrows>) -> Machine {
+    fn loan(from: &str, cpus: u32) -> Loan {
+        Loan {
+            cpus,
+            from: NodeName::from(from),
+            unguarded: false,
+        }
+    }
+
+    fn machine(loans: Option<Vec<Loan>>) -> Machine {
         Machine {
-            borrows,
+            borrows: loans.map(|loans| crate::state::Borrows {
+                most: 4,
+                lenders: 2,
+                loans,
+            }),
             ..super::super::alter::plain()
         }
     }
 
     #[test]
     fn a_machine_borrows_while_it_runs_and_does_not_move() {
-        let of = |cpus| {
-            Some(Borrows {
-                most: 4,
-                cpus,
-                from: NodeName::from("worker-1"),
-                unguarded: false,
-            })
-        };
-        assert_eq!(wants(&machine(None)), None);
-        assert_eq!(wants(&machine(of(0))), None);
-        assert_eq!(wants(&machine(of(2))), of(2).as_ref());
-        let mut moves = machine(of(2));
+        let two = || vec![loan("worker-1", 2), loan("worker-3", 4)];
+        assert_eq!(wants(&machine(None)), []);
+        assert_eq!(wants(&machine(Some(Vec::new()))), []);
+        assert_eq!(wants(&machine(Some(two()))), two());
+        let mut moves = machine(Some(two()));
         moves.moving = Some(NodeName::from("worker-2"));
-        assert_eq!(wants(&moves), None);
-        let mut stops = machine(of(2));
+        assert_eq!(wants(&moves), []);
+        let mut stops = machine(Some(two()));
         stops.wanted = Phase::Stopped;
-        assert_eq!(wants(&stops), None);
+        assert_eq!(wants(&stops), []);
+    }
+
+    #[test]
+    fn what_it_has_of_one_worker_is_right_whatever_it_has_of_another() {
+        let now = [
+            vmm::straddling::Loan {
+                from: "worker-1".into(),
+                processors: vec![4, 5],
+            },
+            vmm::straddling::Loan {
+                from: "worker-3".into(),
+                processors: vec![8],
+            },
+        ];
+        // As a worker started again sees it: how the vmm was asked it does not know.
+        assert!(has(&now, &[], &loan("worker-1", 2)));
+        assert!(!has(&now, &[], &loan("worker-3", 2)));
+        assert!(!has(&now, &[], &loan("worker-2", 2)));
+        let unguarded = Loan {
+            unguarded: true,
+            ..loan("worker-1", 2)
+        };
+        assert!(!has(&now, &[loan("worker-1", 2)], &unguarded));
+        assert!(has(&now, &[loan("worker-3", 4)], &loan("worker-1", 2)));
     }
 
     #[test]

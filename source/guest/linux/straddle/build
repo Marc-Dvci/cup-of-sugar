@@ -26,7 +26,7 @@ cp "$here/../configs/$version/x86-64.config" .config
 # X86_WALK_ALIAS: the page tables have a second address, for the processor's walker. NO_HZ_FULL and RCU_NOCB_CPU: a
 # borrowed processor that runs one task is left alone. HZ_100: each tick writes a page both servers have. Large pages:
 # fewer page tables, which the processors of both servers walk.
-./scripts/config -e X86_WALK_ALIAS -d HZ_1000 -e HZ_100 -d NO_HZ_IDLE -e NO_HZ_FULL -e RCU_NOCB_CPU \
+./scripts/config -e X86_WALK_ALIAS -d HZ_1000 -d HZ_250 -e HZ_100 -d NO_HZ_IDLE -e NO_HZ_FULL -e RCU_NOCB_CPU \
     -e TRANSPARENT_HUGEPAGE -e TRANSPARENT_HUGEPAGE_ALWAYS -d TRANSPARENT_HUGEPAGE_MADVISE
 make olddefconfig >/dev/null
 for option in X86_WALK_ALIAS HZ_100 NO_HZ_FULL RCU_NOCB_CPU TRANSPARENT_HUGEPAGE_ALWAYS; do

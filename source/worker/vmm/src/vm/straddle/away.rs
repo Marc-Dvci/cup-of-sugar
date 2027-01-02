@@ -22,7 +22,7 @@ use crate::assets::Mapping;
 use crate::proto::saved;
 use crate::vm::bus::{Bus, lock};
 use crate::vm::places::{Access, AtHome, Places};
-use crate::vm::vcpu::{Buses, Gate, Processors, Wanted, answer};
+use crate::vm::vcpu::{Buses, Gate, Hypervisor, Processors, Wanted, answer};
 use crate::vm::{Backing, Ending, arch, memory};
 
 /// How long home has to come once the lending is agreed.
@@ -89,7 +89,7 @@ impl Far {
         id: usize,
         vcpu: &mut VcpuFd,
         access: &Access,
-    ) -> anyhow::Result<Option<Vec<u8>>> {
+    ) -> anyhow::Result<(Option<Vec<u8>>, Option<Access>)> {
         let wait = || self.answers.wait(id);
         let id = u8::try_from(id)?;
         if let Some(settler) = self.settler.get() {
@@ -102,21 +102,26 @@ impl Far {
             id,
             access: access.clone(),
         })?;
-        Ok(wait())
+        // The next part of it, if it has one, is found as the processor runs on.
+        Ok((wait(), None))
     }
 }
 
 impl AtHome for Far {
     fn reach(&self, id: usize, vcpu: &mut VcpuFd, access: Access) {
-        // One that cannot be asked for is lost with home, and this half with it.
-        let found = self.ask(id, vcpu, &access).ok().flatten();
-        if !access.write {
-            let found = found.filter(|found| found.len() == access.data.len());
-            answer(
-                vcpu,
-                &access,
-                &found.unwrap_or_else(|| vec![0xff; access.data.len()]),
-            );
+        let mut left = Some(access);
+        while let Some(access) = left {
+            // One that cannot be asked for is lost with home, and this half with it.
+            let (found, next) = self.ask(id, vcpu, &access).unwrap_or_default();
+            if !access.write {
+                let found = found.filter(|found| found.len() == access.data.len());
+                answer(
+                    vcpu,
+                    &access,
+                    &found.unwrap_or_else(|| vec![0xff; access.data.len()]),
+                );
+            }
+            left = next;
         }
     }
 
@@ -313,7 +318,7 @@ impl Half {
         arch::create(&vm, crate::fitting::InterruptController::GicV3, cpus)?;
         arch::ioapic::hide(&vm).context("the IOAPIC here cannot be hidden")?;
         stolen::hide(&vm)?;
-        let program = Program::put(&vm, cpus, shape.stand_in)?;
+        let program = Arc::new(Program::put(&vm, cpus, shape.stand_in)?);
         let vcpus = (0..cpus)
             .map(|id| {
                 let vcpu = vm
@@ -338,7 +343,7 @@ impl Half {
             ..How::default()
         };
         memory
-            .across(&how.across(false), &links)
+            .across(&how.across(false, 0), &links)
             .context("the host module cannot have the memory lie on two servers")?;
 
         let answers = Arc::new(Answers::default());
@@ -360,6 +365,8 @@ impl Half {
             psci: arch::Psci,
             places,
             readonly: Vec::new(),
+            // A machine that runs a hypervisor of its own borrows nothing (home.rs).
+            hypervisor: Hypervisor::new(false, false),
         });
         let gate = Arc::new(Gate::new(Wanted::Run, vec![true; usize::from(cpus)]));
         let (endings, mut ended) = tokio::sync::mpsc::unbounded_channel();
@@ -378,6 +385,7 @@ impl Half {
             })?;
         let joint = Arc::new(Joint {
             side: Side::Lender(untold.clone()),
+            lender: 0,
             vm,
             reach: processors.reach(),
             buses,
@@ -421,9 +429,12 @@ impl Half {
                     }
                 });
                 let telling = settler.clone();
-                joint.buses.places.tell(Some(Arc::new(move |id, vector| {
-                    telling.interrupt(id, vector);
-                })));
+                joint.buses.places.tell(
+                    0,
+                    Some(Arc::new(move |id, vector| {
+                        telling.interrupt(id, vector);
+                    })),
+                );
                 let (running, said) = (settler.clone(), joint.said.clone());
                 let thread = std::thread::Builder::new()
                     .name("virtax-settle".into())
@@ -475,7 +486,7 @@ impl Half {
                 }
                 Message::Return { id } => match &self.settler {
                     Some((settler, _)) => settler.send_home(id),
-                    None => self.joint.give(id, |_| {})?,
+                    None => self.joint.give(id, |_| Ok(()))?,
                 },
                 Message::Ping { sent } => {
                     let read = clock::counter();
@@ -550,10 +561,10 @@ impl Half {
         // memory's end before its thread is waited for.
         self.gate.set(Wanted::Stop);
         self.processors.kick();
-        if let Err(error) = self.memory.gather() {
+        if let Err(error) = self.memory.gather(0) {
             tracing::warn!(%error, "the memory of a machine that was lent processors is not let go");
         }
-        self.joint.buses.places.tell(None);
+        self.joint.buses.places.tell(0, None);
         if let Some((_, thread)) = self.settler {
             let _ = thread.join();
         }

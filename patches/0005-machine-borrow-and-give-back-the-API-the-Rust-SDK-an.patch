@@ -1,0 +1,1086 @@
+From 2b5903739e9a672f7a5dcabbfe2b68529c4a124f Mon Sep 17 00:00:00 2001
+From: Marc Donovici <Marc-Dvci@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 13:26:38 +0100
+Subject: [PATCH 5/6] machine borrow and give-back: the API, the Rust SDK and
+ vx
+
+---
+ cli/src/machine.rs                            | 97 +++++++++++++++++++
+ cli/src/making.rs                             | 27 ++++++
+ cli/tests/machine.rs                          | 57 ++++++++++-
+ client/src/shape.rs                           |  1 +
+ .../api/proto/virtax/control/machine.proto    | 20 ++++
+ control/bin/examples/mixed.rs                 |  2 +
+ control/bin/src/given.rs                      | 14 +++
+ control/bin/src/machine.rs                    | 55 ++++++++++-
+ control/bin/src/machine/stop_signal_tests.rs  |  2 +
+ control/bin/tests/control.rs                  |  8 ++
+ control/bin/tests/guest_services.rs           |  2 +
+ control/bin/tests/inside_ends.rs              |  2 +
+ control/bin/tests/load.rs                     |  2 +
+ control/bin/tests/not_given.rs                | 29 ++++++
+ control/bin/tests/point_places.rs             |  2 +
+ control/bin/tests/public.rs                   |  4 +
+ control/bin/tests/reach.rs                    |  2 +
+ control/bin/tests/refused_at_the_door.rs      |  2 +
+ control/bin/tests/too_many_processors.rs      |  2 +
+ sdk/rust/src/json.rs                          | 21 ++++
+ sdk/rust/src/lib.rs                           |  9 +-
+ sdk/rust/src/machine.rs                       | 40 ++++++++
+ sdk/rust/src/machines.rs                      | 93 ++++++++++++++++++
+ sdk/rust/tests/fake/mod.rs                    | 38 ++++++++
+ sdk/rust/tests/json.rs                        |  1 +
+ sdk/rust/tests/requests.rs                    | 13 +++
+ 26 files changed, 535 insertions(+), 10 deletions(-)
+
+diff --git a/cli/src/machine.rs b/cli/src/machine.rs
+index f81a31ab6..d21400cb7 100644
+--- a/cli/src/machine.rs
++++ b/cli/src/machine.rs
+@@ -62,6 +62,12 @@ pub enum Machine {
+     Back(Back),
+     #[command(about = "Change how many processors and how much memory a running machine has")]
+     Resize(Resize),
++    #[command(
++        about = "Give a running machine processors of another worker beside its own: it runs on both, and does not stop"
++    )]
++    Borrow(Borrow),
++    #[command(about = "Have a machine give back the processors it borrowed")]
++    GiveBack(GiveBack),
+     #[command(about = "Give a machine one more disk or net")]
+     Plug(Plug),
+     #[command(about = "Take a disk or a net away from a machine; the disk stays")]
+@@ -123,6 +129,8 @@ impl Machine {
+             Self::Move(command) => command.run(cx).await,
+             Self::Back(command) => command.run(cx).await,
+             Self::Resize(command) => command.run(cx).await,
++            Self::Borrow(command) => command.run(cx).await,
++            Self::GiveBack(command) => command.run(cx).await,
+             Self::Plug(command) => command.run(cx).await,
+             Self::Unplug(command) => command.run(cx).await,
+             Self::Egress(command) => command.run(cx).await,
+@@ -338,6 +346,7 @@ pub fn machine_item(machine: &Placed) -> View {
+                 machine.moving.as_ref().map(ToString::to_string).into(),
+             ),
+             ("Processors", processors.into()),
++            ("Borrows", borrows(machine).into()),
+             ("Memory", memory.into()),
+             ("Devices", devices(machine).into()),
+             ("Command", command),
+@@ -433,6 +442,24 @@ pub fn point_item(point: &virtax::Point) -> View {
+     })
+ }
+ 
++/// The processors of other workers the machine borrows, or how many it could.
++fn borrows(machine: &Placed) -> Option<String> {
++    let borrows = machine.borrows.as_ref()?;
++    if borrows.loans.is_empty() {
++        return Some(match borrows.lenders {
++            0 | 1 => format!("none of at most {}", borrows.most),
++            lenders => format!("none of at most {} from each of {lenders}", borrows.most),
++        });
++    }
++    let loans = borrows.loans.iter();
++    Some(
++        loans
++            .map(|loan| format!("{} from {}", loan.cpus, loan.from))
++            .collect::<Vec<_>>()
++            .join(", "),
++    )
++}
++
+ fn becomes(doing: &str, wanted: &Wanted) -> View {
+     View::Text(format!("{doing} machine {}", wanted.machine))
+ }
+@@ -502,6 +529,8 @@ impl Create {
+                 size,
+                 inside,
+                 interrupt_controller,
++                borrows,
++                lenders,
+             } => {
+                 let mut builder = machines
+                     .create_oci(disk, size)
+@@ -510,6 +539,12 @@ impl Create {
+                 if let Some(controller) = interrupt_controller {
+                     builder = builder.interrupt_controller(controller);
+                 }
++                if let Some(borrows) = borrows {
++                    builder = builder.borrows(borrows);
++                }
++                if let Some(lenders) = lenders {
++                    builder = builder.lenders(lenders);
++                }
+                 if let Some(workdir) = inside.run.workdir {
+                     builder = builder.workdir(workdir);
+                 }
+@@ -968,6 +1003,68 @@ impl Move {
+     }
+ }
+ 
++#[derive(Args)]
++pub struct Borrow {
++    #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
++    pub machine: String,
++    #[arg(long, help = "the worker to borrow them from", add = completion::thing(Thing::Node))]
++    pub from: String,
++    #[arg(
++        long,
++        help = "how many processors; at most what the machine was made with room for (--borrows)"
++    )]
++    pub cpus: u32,
++    #[arg(
++        long,
++        help = "quicker for work that writes much memory, but the machine ends if that worker is lost; without it the machine goes on, and nothing of its work is lost"
++    )]
++    pub unguarded: bool,
++}
++
++impl Borrow {
++    async fn run(self, cx: &mut Cx) -> Ran {
++        let handle = cx.client().await?.machine(self.machine);
++        let mut borrow = handle.borrow(self.from.as_str(), self.cpus);
++        if self.unguarded {
++            borrow = borrow.unguarded();
++        }
++        let machine = borrow.await?;
++        let view = View::Text(format!(
++            "The machine {} borrows {} from {}.",
++            machine.id,
++            shown::processors(u64::from(self.cpus)),
++            self.from
++        ));
++        placed_answer(cx, &machine, view)
++    }
++}
++
++#[derive(Args)]
++pub struct GiveBack {
++    #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
++    pub machine: String,
++    #[arg(long, help = "the worker to give them back to; every one it borrows from, unless given", add = completion::thing(Thing::Node))]
++    pub from: Option<String>,
++}
++
++impl GiveBack {
++    async fn run(self, cx: &mut Cx) -> Ran {
++        let handle = cx.client().await?.machine(self.machine);
++        let machine = match &self.from {
++            Some(from) => handle.give_back_to(from.as_str()).await?,
++            None => handle.give_back().await?,
++        };
++        let view = View::Text(match &self.from {
++            Some(from) => format!(
++                "The machine {} gives back what it borrowed from {from}.",
++                machine.id
++            ),
++            None => format!("The machine {} gives back what it borrowed.", machine.id),
++        });
++        placed_answer(cx, &machine, view)
++    }
++}
++
+ #[derive(Args)]
+ pub struct Resize {
+     #[arg(help = "the machine", add = completion::thing(Thing::Machine))]
+diff --git a/cli/src/making.rs b/cli/src/making.rs
+index 0179932bd..9f30424a4 100644
+--- a/cli/src/making.rs
++++ b/cli/src/making.rs
+@@ -171,6 +171,20 @@ pub struct Making {
+         help = "for an oci machine of arm64, the interrupt controller it has for life: gic-v3, or gic-v2 for a machine of at most 8 processors, which runs only on workers that give one. What the cluster chooses, unless given. A machine made from a point has the point's, so it does not take it"
+     )]
+     pub interrupt_controller: Option<InterruptController>,
++    #[arg(
++        long,
++        value_name = "CPUS",
++        help = "for an oci machine, room to borrow this many processors of another worker while it runs (vx machine borrow), beside its own"
++    )]
++    pub borrows: Option<u32>,
++    #[arg(
++        long,
++        value_name = "WORKERS",
++        requires = "borrows",
++        value_parser = clap::value_parser!(u32).range(1..=4),
++        help = "from how many workers at once, each the processors --borrows says; one unless given, and at most four"
++    )]
++    pub lenders: Option<u32>,
+ }
+ 
+ pub const ONE_GIB: u64 = 1 << 30;
+@@ -203,6 +217,13 @@ fn interrupt_controller_of_oci() -> Failure {
+     .detail("flag", "--interrupt-controller")
+ }
+ 
++fn borrows_of_oci() -> Failure {
++    Failure::invalid(
++        "an efi machine cannot borrow processors: --borrows is for an oci machine, whose kernel is virtax's own",
++    )
++    .detail("flag", "--borrows")
++}
++
+ fn nothing_inside(flag: String) -> Failure {
+     Failure::invalid(
+         "an efi machine runs nothing of virtax's, so it takes no command, variables, secrets or guest services",
+@@ -328,6 +349,8 @@ pub enum Start {
+         size: virtax::Size,
+         inside: Box<virtax::Inside>,
+         interrupt_controller: Option<virtax::InterruptController>,
++        borrows: Option<u32>,
++        lenders: Option<u32>,
+     },
+     Efi {
+         disk: String,
+@@ -366,6 +389,7 @@ impl Making {
+                 "--interrupt-controller",
+                 self.interrupt_controller.is_some(),
+             ),
++            ("--borrows", self.borrows.is_some()),
+             ("--cpus", self.cpus.is_some()),
+             ("--memory", self.memory.is_some()),
+             ("--most-cpus", self.most_cpus.is_some()),
+@@ -429,6 +453,7 @@ impl Making {
+                 None if self.interrupt_controller.is_some() => {
+                     return Err(interrupt_controller_of_oci());
+                 }
++                None if self.borrows.is_some() => return Err(borrows_of_oci()),
+                 None => Start::Efi {
+                     disk: disk.to_owned(),
+                     size,
+@@ -443,6 +468,8 @@ impl Making {
+                 size,
+                 inside: Box::new(self.inside(args, inner, services)?),
+                 interrupt_controller: self.interrupt_controller.map(interrupt_controller),
++                borrows: self.borrows,
++                lenders: self.lenders,
+             },
+         })
+     }
+diff --git a/cli/tests/machine.rs b/cli/tests/machine.rs
+index 417526a30..b11a473e4 100644
+--- a/cli/tests/machine.rs
++++ b/cli/tests/machine.rs
+@@ -11,7 +11,7 @@ use tokio_stream::wrappers::TcpListenerStream;
+ use tonic::codegen::BoxStream;
+ 
+ use tonic::{Code, Request, Response, Status, Streaming, async_trait};
+-use virtax_cluster_proto::{Placed, Wanted};
++use virtax_cluster_proto::{Borrows, Loan, Placed, Wanted};
+ use virtax_control_api::cluster as c;
+ use virtax_control_api::disk as d;
+ use virtax_control_api::fs as f;
+@@ -34,6 +34,7 @@ fn no_such_machine(machine: &str) -> Status {
+ 
+ fn placed() -> Placed {
+     Placed {
++        borrows: None,
+         needs: None,
+         arriving: None,
+         id: "m-1".to_owned(),
+@@ -558,6 +559,34 @@ impl m::machine_server::Machine for Fake {
+         ))
+     }
+ 
++    async fn borrow(&self, request: Request<m::BorrowRequest>) -> Result<Response<Placed>, Status> {
++        let request = request.into_inner();
++        let mut machine = placed();
++        machine.borrows = Some(Borrows {
++            most: 4,
++            lenders: 1,
++            loans: vec![Loan {
++                cpus: request.cpus,
++                from: request.from,
++                unguarded: request.unguarded,
++            }],
++        });
++        Ok(Response::new(machine))
++    }
++
++    async fn give_back(
++        &self,
++        request: Request<m::GiveBackRequest>,
++    ) -> Result<Response<Placed>, Status> {
++        let mut machine = placed();
++        machine.id = request.into_inner().machine;
++        machine.borrows = Some(Borrows {
++            most: 4,
++            ..Default::default()
++        });
++        Ok(Response::new(machine))
++    }
++
+     async fn start(&self, request: Request<m::StartRequest>) -> Result<Response<Wanted>, Status> {
+         Ok(Response::new(Wanted {
+             machine: request.into_inner().machine,
+@@ -914,6 +943,8 @@ fn the_group_lists_its_commands() {
+         "capture",
+         "move",
+         "resize",
++        "borrow",
++        "give-back",
+         "plug",
+         "unplug",
+         "egress",
+@@ -2059,6 +2090,30 @@ async fn a_refusal_whose_field_says_its_reason_is_said_once() {
+     );
+ }
+ 
++#[tokio::test(flavor = "multi_thread")]
++async fn a_machine_borrows_processors_of_another_worker_and_gives_them_back() {
++    let api = serve(68).await;
++    let output = vx(
++        api,
++        &[
++            "machine", "borrow", "m-1", "--from", "worker-2", "--cpus", "4",
++        ],
++        b"",
++    )
++    .await;
++    assert_eq!(
++        text(&output.stdout),
++        "The machine m-1 borrows 4 processors from worker-2.\n",
++        "{}",
++        text(&output.stderr)
++    );
++    let output = vx(api, &["machine", "give-back", "m-1"], b"").await;
++    assert_eq!(
++        text(&output.stdout),
++        "The machine m-1 gives back what it borrowed.\n"
++    );
++}
++
+ #[tokio::test]
+ async fn call_sends_what_it_reads_before_it_waits_for_an_answer() {
+     let api = serve(47).await;
+diff --git a/client/src/shape.rs b/client/src/shape.rs
+index d549bf4b1..d0f471d4c 100644
+--- a/client/src/shape.rs
++++ b/client/src/shape.rs
+@@ -1239,6 +1239,7 @@ mod tests {
+                 architecture: machine::Architecture::X8664.into(),
+                 interrupt_controller: None,
+             }),
++            borrows: None,
+             arriving: None,
+             id: "mac-1".into(),
+             waiting: None,
+diff --git a/control/api/proto/virtax/control/machine.proto b/control/api/proto/virtax/control/machine.proto
+index c4bcde05d..272d97a16 100644
+--- a/control/api/proto/virtax/control/machine.proto
++++ b/control/api/proto/virtax/control/machine.proto
+@@ -22,6 +22,10 @@ service Machine {
+   rpc Move(MoveRequest) returns (virtax.cluster.Placed);
+   rpc Back(BackRequest) returns (virtax.cluster.Placed);
+   rpc Resize(ResizeRequest) returns (virtax.cluster.Placed);
++  // A running machine has processors of another worker beside its own, and
++  // gives them back.
++  rpc Borrow(BorrowRequest) returns (virtax.cluster.Placed);
++  rpc GiveBack(GiveBackRequest) returns (virtax.cluster.Placed);
+   rpc Plug(PlugRequest) returns (virtax.cluster.Placed);
+   rpc Unplug(UnplugRequest) returns (virtax.cluster.Placed);
+   rpc Egress(EgressRequest) returns (virtax.cluster.Placed);
+@@ -123,6 +127,22 @@ message ResizeRequest {
+   optional uint64 memory = 3;
+ }
+ 
++message BorrowRequest {
++  string machine = 1;
++  // The worker they are borrowed from.
++  string from = 2;
++  uint32 cpus = 3;
++  // Quicker where the machine writes much memory there; but the machine ends
++  // when that worker is lost, which it otherwise outlives.
++  bool unguarded = 4;
++}
++
++message GiveBackRequest {
++  string machine = 1;
++  // The worker they are given back to: every one it borrows of, when not said.
++  optional string from = 2;
++}
++
+ message PlugRequest {
+   string machine = 1;
+   virtax.machine.Device device = 2;
+diff --git a/control/bin/examples/mixed.rs b/control/bin/examples/mixed.rs
+index a840a5a03..c5077d042 100644
+--- a/control/bin/examples/mixed.rs
++++ b/control/bin/examples/mixed.rs
+@@ -269,6 +269,8 @@ where
+ fn oci(disk: &str) -> model::Start {
+     model::Start {
+         from: Some(model::start::From::Oci(Box::new(model::FromOci {
++            borrows: None,
++            lenders: None,
+             interrupt_controller: None,
+             disk: String::from(disk),
+             size: Some(model::Size {
+diff --git a/control/bin/src/given.rs b/control/bin/src/given.rs
+index 3ff72de78..bcae34712 100644
+--- a/control/bin/src/given.rs
++++ b/control/bin/src/given.rs
+@@ -318,6 +318,20 @@ impl Given for machine::ResizeRequest {
+     }
+ }
+ 
++impl Given for machine::BorrowRequest {
++    fn given(&self) -> Result<(), Status> {
++        filled(&self.machine, &of("machine"))?;
++        filled(&self.from, &of("from"))?;
++        more_than_nothing(self.cpus.into(), &of("cpus"))
++    }
++}
++
++impl Given for machine::GiveBackRequest {
++    fn given(&self) -> Result<(), Status> {
++        filled(&self.machine, &of("machine"))
++    }
++}
++
+ impl Given for machine::PlugRequest {
+     fn given(&self) -> Result<(), Status> {
+         filled(&self.machine, &of("machine"))?;
+diff --git a/control/bin/src/machine.rs b/control/bin/src/machine.rs
+index f9c97af05..00a21a48b 100644
+--- a/control/bin/src/machine.rs
++++ b/control/bin/src/machine.rs
+@@ -11,11 +11,11 @@ use virtax_cluster::proto::{
+ };
+ use virtax_control_api::machine::machine_server::Machine as Service;
+ use virtax_control_api::machine::{
+-    BackRequest, CaptureRequest, Chunk, ConsoleRequest, CreateRequest, EgressRequest, GetRequest,
+-    HibernateRequest, ListAnswer, ListRequest, MoveRequest, MovingRequest, NamesRequest,
+-    NotArriving, NotHeard, NotSettled, PauseRequest, PlugRequest, RemoveAnswer, RemoveRequest,
+-    ResizeRequest, ResumeRequest, StartRequest, StopRequest, UnplugRequest, UpdateRequest,
+-    WakeRequest, console_request,
++    BackRequest, BorrowRequest, CaptureRequest, Chunk, ConsoleRequest, CreateRequest,
++    EgressRequest, GetRequest, GiveBackRequest, HibernateRequest, ListAnswer, ListRequest,
++    MoveRequest, MovingRequest, NamesRequest, NotArriving, NotHeard, NotSettled, PauseRequest,
++    PlugRequest, RemoveAnswer, RemoveRequest, ResizeRequest, ResumeRequest, StartRequest,
++    StopRequest, UnplugRequest, UpdateRequest, WakeRequest, console_request,
+ };
+ use virtax_machine::proto::{
+     Device, NoSuchMachine, NotOfTheNetwork, Point, Size, Start, device, start,
+@@ -622,6 +622,13 @@ impl Service for Api {
+         {
+             return Err(self.rules_not_agreed(&state, virtax_cluster::rules::EIGHTH));
+         }
++        if let Some(start::From::Oci(oci)) =
++            request.start.as_ref().and_then(|start| start.from.as_ref())
++            && oci.borrows.is_some_and(|borrows| borrows > 0)
++            && !virtax_cluster::rules::seventeenth(&state)
++        {
++            return Err(self.rules_not_agreed(&state, virtax_cluster::rules::SEVENTEENTH));
++        }
+         let devices = at_the_point_s_places(
+             &state,
+             request.start.as_ref(),
+@@ -859,6 +866,44 @@ impl Service for Api {
+         resized(self, request).await.map(crate::answered::answer)
+     }
+ 
++    async fn borrow(&self, request: Request<BorrowRequest>) -> Result<Response<Placed>, Status> {
++        let request = request.into_inner();
++        crate::given::Given::given(&request)?;
++        let state = self.state();
++        if !virtax_cluster::rules::seventeenth(&state) {
++            return Err(self.rules_not_agreed(&state, virtax_cluster::rules::SEVENTEENTH));
++        }
++        if let Some(refusal) = arriving(&state, &request.machine) {
++            return Err(refusal);
++        }
++        self.propose(Change::BorrowProcessors(
++            virtax_cluster::proto::BorrowProcessors {
++                machine: request.machine,
++                from: request.from,
++                cpus: request.cpus,
++                unguarded: request.unguarded,
++            },
++        ))
++        .await
++        .map(crate::answered::answer)
++    }
++
++    async fn give_back(
++        &self,
++        request: Request<GiveBackRequest>,
++    ) -> Result<Response<Placed>, Status> {
++        let request = request.into_inner();
++        crate::given::Given::given(&request)?;
++        self.propose(Change::GiveBackProcessors(
++            virtax_cluster::proto::GiveBackProcessors {
++                machine: request.machine,
++                from: request.from,
++            },
++        ))
++        .await
++        .map(crate::answered::answer)
++    }
++
+     async fn plug(&self, request: Request<PlugRequest>) -> Result<Response<Placed>, Status> {
+         let request = request.into_inner();
+         crate::given::Given::given(&request)?;
+diff --git a/control/bin/src/machine/stop_signal_tests.rs b/control/bin/src/machine/stop_signal_tests.rs
+index 78156e9e2..6f384b150 100644
+--- a/control/bin/src/machine/stop_signal_tests.rs
++++ b/control/bin/src/machine/stop_signal_tests.rs
+@@ -22,6 +22,8 @@ fn with_a_disk_whose_image_stops_by(signal: &str) -> State {
+ fn from_the_disk(stop_signal: Option<&str>) -> Start {
+     Start {
+         from: Some(start::From::Oci(Box::new(FromOci {
++            borrows: None,
++            lenders: None,
+             interrupt_controller: None,
+             disk: String::from("dsk_a"),
+             size: None,
+diff --git a/control/bin/tests/control.rs b/control/bin/tests/control.rs
+index f00c5e004..f8bd83b7c 100644
+--- a/control/bin/tests/control.rs
++++ b/control/bin/tests/control.rs
+@@ -452,6 +452,8 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
+         let creating = |disk: &str| machine::CreateRequest {
+             start: Some(Start {
+                 from: Some(start::From::Oci(Box::new(FromOci {
++                    borrows: None,
++                    lenders: None,
+                     interrupt_controller: None,
+                     disk: disk.to_owned(),
+                     size: Some(Size {
+@@ -1012,6 +1014,8 @@ async fn a_nets_rules_counted_by_their_ports_and_its_names_are_limited_where_eve
+         let oci = |counted: u32| machine::CreateRequest {
+             start: Some(Start {
+                 from: Some(start::From::Oci(Box::new(FromOci {
++                    borrows: None,
++                    lenders: None,
+                     interrupt_controller: None,
+                     disk: disk.id.clone(),
+                     size: Some(Size {
+@@ -1642,6 +1646,8 @@ async fn a_most_that_gives_one_half_lets_that_half_grow_and_keeps_the_other_at_i
+                 .create(machine::CreateRequest {
+                     start: Some(Start {
+                         from: Some(start::From::Oci(Box::new(FromOci {
++                            borrows: None,
++                            lenders: None,
+                             interrupt_controller: None,
+                             disk: disk.id,
+                             size: Some(Size {
+@@ -2033,6 +2039,8 @@ async fn machines_are_answered_through_the_services_in_the_order_they_were_made(
+                 .create(machine::CreateRequest {
+                     start: Some(Start {
+                         from: Some(start::From::Oci(Box::new(FromOci {
++                            borrows: None,
++                            lenders: None,
+                             interrupt_controller: None,
+                             disk: disk.id.clone(),
+                             size: Some(Size {
+diff --git a/control/bin/tests/guest_services.rs b/control/bin/tests/guest_services.rs
+index 208759ff1..b68f23a0a 100644
+--- a/control/bin/tests/guest_services.rs
++++ b/control/bin/tests/guest_services.rs
+@@ -66,6 +66,8 @@ async fn a_machine_is_given_only_the_guest_services_the_configuration_has() {
+         .create(machine::CreateRequest {
+             start: Some(Start {
+                 from: Some(start::From::Oci(Box::new(FromOci {
++                    borrows: None,
++                    lenders: None,
+                     interrupt_controller: None,
+                     disk: "dsk_none".to_owned(),
+                     size: Some(Size {
+diff --git a/control/bin/tests/inside_ends.rs b/control/bin/tests/inside_ends.rs
+index 40693189e..df7c1a6de 100644
+--- a/control/bin/tests/inside_ends.rs
++++ b/control/bin/tests/inside_ends.rs
+@@ -293,6 +293,8 @@ async fn reached(last: u8) -> Reached {
+         .create(machine::CreateRequest {
+             start: Some(Start {
+                 from: Some(start::From::Oci(Box::new(FromOci {
++                    borrows: None,
++                    lenders: None,
+                     interrupt_controller: None,
+                     disk: made.id.clone(),
+                     size: Some(Size {
+diff --git a/control/bin/tests/load.rs b/control/bin/tests/load.rs
+index 441337754..404406210 100644
+--- a/control/bin/tests/load.rs
++++ b/control/bin/tests/load.rs
+@@ -98,6 +98,8 @@ async fn life(api: &Channel, proof: &Proof, up: &mut Up, network: &str, stays: b
+         .create(machine::CreateRequest {
+             start: Some(Start {
+                 from: Some(start::From::Oci(Box::new(FromOci {
++                    borrows: None,
++                    lenders: None,
+                     interrupt_controller: None,
+                     disk: made.id.clone(),
+                     size: Some(Size {
+diff --git a/control/bin/tests/not_given.rs b/control/bin/tests/not_given.rs
+index cb2475719..6c2d0c080 100644
+--- a/control/bin/tests/not_given.rs
++++ b/control/bin/tests/not_given.rs
+@@ -109,6 +109,8 @@ fn size(cpus: u32, memory: u64) -> Option<model::Size> {
+ fn oci(size: Option<model::Size>, inside: Option<model::Inside>) -> Option<model::Start> {
+     Some(model::Start {
+         from: Some(model::start::From::Oci(Box::new(model::FromOci {
++            borrows: None,
++            lenders: None,
+             interrupt_controller: None,
+             disk: s("dsk_x"),
+             size,
+@@ -290,6 +292,8 @@ async fn machine_requests_name_what_they_leave_out() {
+         "start.oci.disk",
+         m.create(create(Some(model::Start {
+             from: Some(model::start::From::Oci(Box::new(model::FromOci {
++                borrows: None,
++                lenders: None,
+                 interrupt_controller: None,
+                 disk: s(""),
+                 size: size(1, 1 << 30),
+@@ -470,6 +474,23 @@ async fn machine_requests_name_what_they_leave_out() {
+             memory: Some(0),
+         })
+     );
++    case!("machine", m.borrow(machine::BorrowRequest::default()));
++    case!(
++        "from",
++        m.borrow(machine::BorrowRequest {
++            machine: s("mch_x"),
++            ..Default::default()
++        })
++    );
++    case!(
++        "cpus",
++        m.borrow(machine::BorrowRequest {
++            machine: s("mch_x"),
++            from: s("w"),
++            ..Default::default()
++        })
++    );
++    case!("machine", m.give_back(machine::GiveBackRequest::default()));
+     case!("machine", m.plug(machine::PlugRequest::default()));
+     case!(
+         "device",
+@@ -1664,6 +1685,14 @@ async fn a_lawful_request_that_leaves_out_only_what_it_may_gets_past_what_must_b
+             memory: None,
+         })
+     );
++    lawful!(
++        refused,
++        "Machine.GiveBack",
++        m.give_back(machine::GiveBackRequest {
++            from: None,
++            machine: s("mch_x"),
++        })
++    );
+     lawful!(
+         refused,
+         "Machine.Back",
+diff --git a/control/bin/tests/point_places.rs b/control/bin/tests/point_places.rs
+index fdebfd1a6..ec9c8ca2b 100644
+--- a/control/bin/tests/point_places.rs
++++ b/control/bin/tests/point_places.rs
+@@ -192,6 +192,8 @@ async fn a_machine_from_a_point_has_its_blocks_given_without_a_place_where_the_p
+             .create(machine::CreateRequest {
+                 start: Some(Start {
+                     from: Some(start::From::Oci(Box::new(FromOci {
++                        borrows: None,
++                        lenders: None,
+                         interrupt_controller: None,
+                         disk: root.clone(),
+                         size: Some(Size {
+diff --git a/control/bin/tests/public.rs b/control/bin/tests/public.rs
+index 53c41cb43..d385ce912 100644
+--- a/control/bin/tests/public.rs
++++ b/control/bin/tests/public.rs
+@@ -185,6 +185,8 @@ async fn machine(
+         .create(machine::CreateRequest {
+             start: Some(Start {
+                 from: Some(start::From::Oci(Box::new(FromOci {
++                    borrows: None,
++                    lenders: None,
+                     interrupt_controller: None,
+                     disk: made.id,
+                     size: Some(Size {
+@@ -2464,6 +2466,8 @@ async fn a_nets_rules_and_names_are_answered_as_the_typescript_fake_answers_them
+         let start = |disk: String| {
+             Some(Start {
+                 from: Some(start::From::Oci(Box::new(FromOci {
++                    borrows: None,
++                    lenders: None,
+                     interrupt_controller: None,
+                     disk,
+                     size: Some(Size {
+diff --git a/control/bin/tests/reach.rs b/control/bin/tests/reach.rs
+index 3dc2aac1a..f098f09a5 100644
+--- a/control/bin/tests/reach.rs
++++ b/control/bin/tests/reach.rs
+@@ -414,6 +414,8 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
+             .create(machine::CreateRequest {
+                 start: Some(Start {
+                     from: Some(start::From::Oci(Box::new(FromOci {
++                        borrows: None,
++                        lenders: None,
+                         interrupt_controller: None,
+                         disk: made.id.clone(),
+                         size: Some(Size {
+diff --git a/control/bin/tests/refused_at_the_door.rs b/control/bin/tests/refused_at_the_door.rs
+index 494cb6d0e..197c464ae 100644
+--- a/control/bin/tests/refused_at_the_door.rs
++++ b/control/bin/tests/refused_at_the_door.rs
+@@ -84,6 +84,8 @@ fn create(device: model::Device) -> machine::CreateRequest {
+     machine::CreateRequest {
+         start: Some(model::Start {
+             from: Some(model::start::From::Oci(Box::new(model::FromOci {
++                borrows: None,
++                lenders: None,
+                 interrupt_controller: None,
+                 disk: s("dsk_x"),
+                 size: Some(model::Size {
+diff --git a/control/bin/tests/too_many_processors.rs b/control/bin/tests/too_many_processors.rs
+index 287caade2..c6c56ad35 100644
+--- a/control/bin/tests/too_many_processors.rs
++++ b/control/bin/tests/too_many_processors.rs
+@@ -28,6 +28,8 @@ fn oci(size: Option<model::Size>) -> machine::CreateRequest {
+     machine::CreateRequest {
+         start: Some(model::Start {
+             from: Some(model::start::From::Oci(Box::new(model::FromOci {
++                borrows: None,
++                lenders: None,
+                 interrupt_controller: None,
+                 disk: "dsk_none".to_owned(),
+                 size,
+diff --git a/sdk/rust/src/json.rs b/sdk/rust/src/json.rs
+index 8668e687d..3cf5828ba 100644
+--- a/sdk/rust/src/json.rs
++++ b/sdk/rust/src/json.rs
+@@ -287,6 +287,27 @@ impl Serialize for Machine {
+         out.maybe("gently", self.gently.map(Seconds))?;
+         out.maybe("calledOff", self.called_off.as_ref())?;
+         out.field("needs", &self.needs)?;
++        out.maybe("borrows", self.borrows.as_ref())?;
++        out.end()
++    }
++}
++
++impl Serialize for crate::Borrows {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        let mut out = object(serializer)?;
++        out.field("most", &self.most)?;
++        out.field("lenders", &self.lenders)?;
++        out.field("loans", &self.loans)?;
++        out.end()
++    }
++}
++
++impl Serialize for crate::Loan {
++    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        let mut out = object(serializer)?;
++        out.field("cpus", &self.cpus)?;
++        out.field("from", &self.from)?;
++        out.maybe("unguarded", self.unguarded.then_some(true))?;
+         out.end()
+     }
+ }
+diff --git a/sdk/rust/src/lib.rs b/sdk/rust/src/lib.rs
+index 676e9b579..a56b7252e 100644
+--- a/sdk/rust/src/lib.rs
++++ b/sdk/rust/src/lib.rs
+@@ -71,12 +71,13 @@ pub use ids::{
+ pub use inside::{Exec, KeptInput, Line, LineStream, Signal, Terminal, TunnelTo, Typed, Written};
+ pub use license::{Feature, License, LicenseSeen, Licensed, Licenses, Rejection, Standing, Terms};
+ pub use machine::{
+-    Action, Architecture, Block, CalledOff, Device, Doing, Egress, Ended, EnvValue, Environment,
+-    Has, Inside, InterruptController, Kind, Lacking, Machine, Most, Needs, Net, Phase, Ports,
+-    Protocol, Rule, Run, SecretFile, SecretRef, Shape, Size, UsesService, Wanted, WhenItEnds,
++    Action, Architecture, Block, Borrows, CalledOff, Device, Doing, Egress, Ended, EnvValue,
++    Environment, Has, Inside, InterruptController, Kind, Lacking, Loan, Machine, Most, Needs, Net,
++    Phase, Ports, Protocol, Rule, Run, SecretFile, SecretRef, Shape, Size, UsesService, Wanted,
++    WhenItEnds,
+ };
+ pub use machines::{
+-    AddBlock, AddNet, Back, Capture, CreateEfi, CreateFromPoint, CreateOci, Lifecycle,
++    AddBlock, AddNet, Back, Borrow, Capture, CreateEfi, CreateFromPoint, CreateOci, Lifecycle,
+     ListMachines, MachineHandle, Machines, Move, RemoveDisks, RemoveMachine, Removed, Resize, Stop,
+     UpdateMachine,
+ };
+diff --git a/sdk/rust/src/machine.rs b/sdk/rust/src/machine.rs
+index e762b3c91..875982e98 100644
+--- a/sdk/rust/src/machine.rs
++++ b/sdk/rust/src/machine.rs
+@@ -1191,6 +1191,33 @@ pub struct Machine {
+     pub called_off: Option<CalledOff>,
+     /// What it needs of the worker it runs on.
+     pub needs: Needs,
++    /// Its room to borrow processors of other workers, and what it borrows now; none for a machine made without.
++    pub borrows: Option<Borrows>,
++}
++
++/// The processors of other workers a machine may run on beside its own
++/// ([`MachineHandle::borrow`](crate::MachineHandle::borrow)).
++#[derive(Clone, Debug, PartialEq, Eq)]
++#[non_exhaustive]
++pub struct Borrows {
++    /// How many of one worker it has room for, fixed when it was made.
++    pub most: u32,
++    /// Of how many workers it may borrow at once, fixed too.
++    pub lenders: u32,
++    /// What it borrows while it runs, each of another worker; empty while it borrows nothing.
++    pub loans: Vec<Loan>,
++}
++
++/// The processors of one other worker a machine runs on beside its own.
++#[derive(Clone, Debug, PartialEq, Eq)]
++#[non_exhaustive]
++pub struct Loan {
++    /// How many there are.
++    pub cpus: u32,
++    /// The worker they are of.
++    pub from: NodeName,
++    /// Whether the machine ends when that worker is lost ([`Borrow::unguarded`](crate::Borrow::unguarded)).
++    pub unguarded: bool,
+ }
+ 
+ impl Machine {
+@@ -1224,6 +1251,19 @@ impl Machine {
+                 why: off.why,
+             }),
+             needs: Needs::from_wire(placed.needs),
++            borrows: placed.borrows.map(|borrows| Borrows {
++                most: borrows.most,
++                lenders: borrows.lenders,
++                loans: borrows
++                    .loans
++                    .into_iter()
++                    .map(|loan| Loan {
++                        cpus: loan.cpus,
++                        from: loan.from.into(),
++                        unguarded: loan.unguarded,
++                    })
++                    .collect(),
++            }),
+         })
+     }
+ }
+diff --git a/sdk/rust/src/machines.rs b/sdk/rust/src/machines.rs
+index d379ede37..8bfdf51b8 100644
+--- a/sdk/rust/src/machines.rs
++++ b/sdk/rust/src/machines.rs
+@@ -71,6 +71,8 @@ impl Machines {
+             size,
+             inside: Inside::default(),
+             interrupt_controller: None,
++            borrows: None,
++            lenders: None,
+         }
+     }
+ 
+@@ -519,6 +521,49 @@ impl MachineHandle {
+         }
+     }
+ 
++    /// Gives a running machine this many processors of another worker beside its own, until they are
++    /// [given back](Self::give_back): it runs on both, and its programs neither stop nor know. The machine is one made
++    /// with [room to borrow](CreateOci::borrows), of several workers at once if it was made for
++    /// [that many](CreateOci::lenders).
++    ///
++    /// # Errors
++    ///
++    /// When awaited, [`Invalid::OverMost`](crate::Invalid::OverMost) for more than it has room for.
++    pub fn borrow(&self, from: impl Into<NodeName>, cpus: u32) -> Borrow {
++        Borrow {
++            client: self.client.clone(),
++            id: self.id.clone(),
++            from: from.into(),
++            cpus,
++            unguarded: false,
++        }
++    }
++
++    /// Has the machine give back the processors it borrowed: it is all on its own worker again.
++    pub async fn give_back(&self) -> Result<Machine, Error> {
++        self.gives_back(None).await
++    }
++
++    /// Has it give back those it borrowed from one worker, and keep what it borrows from others.
++    pub async fn give_back_to(&self, from: impl Into<NodeName>) -> Result<Machine, Error> {
++        self.gives_back(Some(from.into())).await
++    }
++
++    async fn gives_back(&self, from: Option<NodeName>) -> Result<Machine, Error> {
++        let request = api::GiveBackRequest {
++            machine: self.id.clone().into(),
++            from: from.map(Into::into),
++        };
++        let placed = self
++            .client
++            .services
++            .machine
++            .clone()
++            .give_back(request)
++            .await?;
++        Machine::from_wire(placed.into_inner())
++    }
++
+     /// Gives the machine one more block or net; a running machine sees it appear.
+     ///
+     /// # Errors
+@@ -949,11 +994,26 @@ pub struct CreateOci {
+     size: Size,
+     inside: Inside,
+     interrupt_controller: Option<crate::InterruptController>,
++    borrows: Option<u32>,
++    lenders: Option<u32>,
+ }
+ 
+ impl CreateOci {
+     creating!();
+ 
++    /// Room to borrow this many processors of another worker while it runs ([`MachineHandle::borrow`]), beside its
++    /// own.
++    pub fn borrows(mut self, cpus: u32) -> Self {
++        self.borrows = Some(cpus);
++        self
++    }
++
++    /// Of how many workers at once, so many processors of each: one unless said, four at most.
++    pub fn lenders(mut self, workers: u32) -> Self {
++        self.lenders = Some(workers);
++        self
++    }
++
+     /// For an arm64 machine, the interrupt controller it has for life: gic-v3, or gic-v2 for a machine of at most 8
+     /// processors, which runs only on workers that give one; unless said, what the cluster chooses.
+     ///
+@@ -1045,6 +1105,8 @@ impl CreateOci {
+                     interrupt_controller: self
+                         .interrupt_controller
+                         .map(|controller| controller.wire() as i32),
++                    borrows: self.borrows,
++                    lenders: self.lenders,
+                     disk: self.boot.into(),
+                     size: Some(size),
+                     inside: Some(self.inside.wire()),
+@@ -1487,6 +1549,37 @@ sends!(Resize => Machine, |this| {
+     Machine::from_wire(placed.into_inner())
+ });
+ 
++/// Gives a running machine processors of another worker: [`MachineHandle::borrow`].
++#[derive(Clone, Debug)]
++#[must_use = "nothing is borrowed until this is awaited"]
++pub struct Borrow {
++    client: Client,
++    id: MachineId,
++    from: NodeName,
++    cpus: u32,
++    unguarded: bool,
++}
++
++impl Borrow {
++    /// Quicker for work that writes much memory on the borrowed processors, but the machine ends when the worker they
++    /// are of is lost. Otherwise it goes on without that worker, and nothing of its work is lost.
++    pub fn unguarded(mut self) -> Self {
++        self.unguarded = true;
++        self
++    }
++}
++
++sends!(Borrow => Machine, |this| {
++    let request = api::BorrowRequest {
++        machine: this.id.into(),
++        from: this.from.into(),
++        cpus: this.cpus,
++        unguarded: this.unguarded,
++    };
++    let placed = this.client.services.machine.clone().borrow(request).await?;
++    Machine::from_wire(placed.into_inner())
++});
++
+ /// Gives a machine a disk under the next free name: [`MachineHandle::add_block`].
+ #[derive(Clone, Debug)]
+ #[must_use = "nothing is added until this is awaited"]
+diff --git a/sdk/rust/tests/fake/mod.rs b/sdk/rust/tests/fake/mod.rs
+index c6ee8cc11..72465cba5 100644
+--- a/sdk/rust/tests/fake/mod.rs
++++ b/sdk/rust/tests/fake/mod.rs
+@@ -917,6 +917,44 @@ impl m::machine_server::Machine for Fake {
+             .ok_or_else(|| not_found(&request.machine))
+     }
+ 
++    async fn borrow(
++        &self,
++        request: Request<m::BorrowRequest>,
++    ) -> Result<Response<cluster::Placed>, Status> {
++        self.state.asked("Machine.Borrow", request.get_ref())?;
++        let request = request.into_inner();
++        self.state
++            .change(&request.machine, |placed| {
++                let borrows = placed.borrows.get_or_insert_default();
++                let loan = cluster::Loan {
++                    cpus: request.cpus,
++                    from: request.from.clone(),
++                    unguarded: request.unguarded,
++                };
++                borrows.loans.retain(|had| had.from != loan.from);
++                borrows.loans.push(loan);
++            })
++            .map(Response::new)
++            .ok_or_else(|| not_found(&request.machine))
++    }
++
++    async fn give_back(
++        &self,
++        request: Request<m::GiveBackRequest>,
++    ) -> Result<Response<cluster::Placed>, Status> {
++        self.state.asked("Machine.GiveBack", request.get_ref())?;
++        let request = request.into_inner();
++        self.state
++            .change(&request.machine, |placed| {
++                let borrows = placed.borrows.get_or_insert_default();
++                borrows
++                    .loans
++                    .retain(|loan| request.from.as_ref().is_some_and(|from| *from != loan.from));
++            })
++            .map(Response::new)
++            .ok_or_else(|| not_found(&request.machine))
++    }
++
+     async fn plug(
+         &self,
+         request: Request<m::PlugRequest>,
+diff --git a/sdk/rust/tests/json.rs b/sdk/rust/tests/json.rs
+index 502c4fbab..83c141ca0 100644
+--- a/sdk/rust/tests/json.rs
++++ b/sdk/rust/tests/json.rs
+@@ -127,6 +127,7 @@ fn inside_of_everything() -> model::Inside {
+ 
+ fn machines() -> Vec<cluster::Placed> {
+     let everything = cluster::Placed {
++        borrows: None,
+         needs: Some(model::Needs {
+             architecture: model::Architecture::X8664.into(),
+             interrupt_controller: None,
+diff --git a/sdk/rust/tests/requests.rs b/sdk/rust/tests/requests.rs
+index a52ecf936..151d1f227 100644
+--- a/sdk/rust/tests/requests.rs
++++ b/sdk/rust/tests/requests.rs
+@@ -273,6 +273,19 @@ async fn a_machines_operations_send_what_they_were_given() {
+         .unwrap();
+     assert_eq!((resize.cpus, resize.memory), (Some(6), Some(12 << 30)));
+ 
++    let straddles = web.borrow("worker-2", 4).unguarded().await.unwrap();
++    let [loan] = &straddles.borrows.unwrap().loans[..] else {
++        panic!("one worker lends");
++    };
++    assert_eq!((loan.cpus, loan.unguarded), (4, true));
++    assert_eq!(loan.from.as_str(), "worker-2");
++    web.borrow("worker-3", 2).await.unwrap();
++    let left = web.give_back_to("worker-2").await.unwrap().borrows.unwrap();
++    let left: Vec<&str> = left.loans.iter().map(|loan| loan.from.as_str()).collect();
++    assert_eq!(left, ["worker-3"]);
++    let alone = web.give_back().await.unwrap().borrows.unwrap();
++    assert!(alone.loans.is_empty());
++
+     let point = web.capture().name("before the upgrade").await.unwrap();
+     assert_eq!(
+         point.disk("boot").map(|disk| disk.as_str()),
+-- 
+2.41.0.windows.3
+

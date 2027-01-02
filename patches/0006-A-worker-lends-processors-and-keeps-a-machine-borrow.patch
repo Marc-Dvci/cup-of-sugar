@@ -1,0 +1,1074 @@
+From ad886ebff7ce835c7ed30ef1448c9ab83a25305b Mon Sep 17 00:00:00 2001
+From: Marc Donovici <Marc-Dvci@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 13:26:38 +0100
+Subject: [PATCH 6/6] A worker lends processors, and keeps a machine borrowing
+
+---
+ worker/bin/proto/virtax/worker/workers.proto |  21 +
+ worker/bin/src/control.rs                    |   2 +
+ worker/bin/src/link/waiting_tests.rs         |   1 +
+ worker/bin/src/peers.rs                      |  28 ++
+ worker/bin/src/real.rs                       |  13 +
+ worker/bin/src/state.rs                      |  24 +
+ worker/bin/src/triggers.rs                   |   2 +
+ worker/bin/src/waiting.rs                    |   3 +
+ worker/bin/src/work.rs                       |  31 +-
+ worker/bin/src/work/alter.rs                 |  70 +--
+ worker/bin/src/work/borrowing.rs             | 478 +++++++++++++++++++
+ worker/bin/src/work/runs.rs                  |   1 +
+ worker/bin/src/work/tests.rs                 |   4 +
+ worker/bin/src/work/tests/back.rs            |   2 +
+ worker/bin/src/work/tests/ended.rs           |   1 +
+ worker/bin/src/work/tests/giving_up.rs       |   1 +
+ worker/bin/src/work/tests/handover.rs        |   2 +
+ worker/bin/src/work/tests/let_go.rs          |   1 +
+ worker/bin/src/work/tests/machines.rs        |   2 +
+ worker/bin/src/work/tests/one_place.rs       |   1 +
+ worker/try/stand-in/src/worker.rs            |   2 +
+ 21 files changed, 662 insertions(+), 28 deletions(-)
+ create mode 100644 worker/bin/src/work/borrowing.rs
+
+diff --git a/worker/bin/proto/virtax/worker/workers.proto b/worker/bin/proto/virtax/worker/workers.proto
+index 9472fb28a..a7c0492b3 100644
+--- a/worker/bin/proto/virtax/worker/workers.proto
++++ b/worker/bin/proto/virtax/worker/workers.proto
+@@ -33,6 +33,27 @@ service Workers {
+   // they are, for a worker getting ready to take the machine that does not
+   // have them. Refused with NoSuchAssets for a name no machine here sees.
+   rpc Assets(AssetsRequest) returns (stream AssetsChunk);
++  // A machine of the calling worker's borrows processors of this one, as the
++  // cluster has agreed (cluster.proto's Borrows): a vmm here waits for it.
++  rpc Lend(LendRequest) returns (LendAnswer);
++}
++
++message LendRequest {
++  string machine = 1;
++  string from = 2;
++  // The agreed position at which the calling worker saw it.
++  uint64 position = 3;
++  // How large the machine's memory can become, in bytes.
++  uint64 memory = 4;
++  // What the machine's vmm shows to be let in: 32 bytes for this lending alone.
++  bytes secret = 5;
++  // The name of the assets the machine sees, when it sees any.
++  optional string assets = 6;
++}
++
++message LendAnswer {
++  // The address and port at which the vmm waits.
++  string address = 1;
+ }
+ 
+ message AssetsRequest {
+diff --git a/worker/bin/src/control.rs b/worker/bin/src/control.rs
+index e1be6afcc..7ab2f2607 100644
+--- a/worker/bin/src/control.rs
++++ b/worker/bin/src/control.rs
+@@ -185,6 +185,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
+                 state.machines.insert(
+                     machine.clone(),
+                     Machine {
++                        borrows: None,
+                         interrupt_controller: crate::state::InterruptController::GicV3,
+                         most: None,
+                         shape,
+@@ -422,6 +423,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
+                 state.machines.insert(
+                     machine.clone(),
+                     Machine {
++                        borrows: None,
+                         interrupt_controller: crate::state::InterruptController::GicV3,
+                         most: None,
+                         shape: found.shape,
+diff --git a/worker/bin/src/link/waiting_tests.rs b/worker/bin/src/link/waiting_tests.rs
+index 1b2155f59..e6c73c1c6 100644
+--- a/worker/bin/src/link/waiting_tests.rs
++++ b/worker/bin/src/link/waiting_tests.rs
+@@ -19,6 +19,7 @@ struct TellWaitingBefore {
+ 
+ fn machine(volume: &str) -> crate::state::Machine {
+     crate::state::Machine {
++        borrows: None,
+         interrupt_controller: crate::state::InterruptController::GicV3,
+         most: None,
+         shape: crate::state::Shape {
+diff --git a/worker/bin/src/peers.rs b/worker/bin/src/peers.rs
+index 1b72878cd..032b4619d 100644
+--- a/worker/bin/src/peers.rs
++++ b/worker/bin/src/peers.rs
+@@ -69,6 +69,14 @@ pub enum Asked {
+         request: wire::RedirectRequest,
+         redirected: oneshot::Sender<Result<u64, String>>,
+     },
++    /// A machine of another worker's borrows processors of this one: answered,
++    /// by a task of its own, with where its vmm is to come, an address of this
++    /// host's the other worker reached it at.
++    Lend {
++        request: wire::LendRequest,
++        at: std::net::IpAddr,
++        lent: oneshot::Sender<Result<String, String>>,
++    },
+     /// The connections of a machine moving here, carried with nothing
+     /// pointed. Answered by a task of its own.
+     Carry {
+@@ -655,6 +663,26 @@ impl Workers for Peers {
+         }))
+     }
+ 
++    async fn lend(
++        &self,
++        request: Request<wire::LendRequest>,
++    ) -> Result<Response<wire::LendAnswer>, Status> {
++        let at = request
++            .local_addr()
++            .ok_or_else(|| {
++                Status::unavailable("this worker does not know the address it was reached at")
++            })?
++            .ip();
++        let request = request.into_inner();
++        let (lent, answered) = oneshot::channel();
++        self.ask(Asked::Lend { request, at, lent }).await?;
++        let address = answered
++            .await
++            .map_err(|_| Status::unavailable("this worker stopped before it lent the processors"))?
++            .map_err(Status::failed_precondition)?;
++        Ok(Response::new(wire::LendAnswer { address }))
++    }
++
+     async fn redirect(
+         &self,
+         request: Request<wire::RedirectRequest>,
+diff --git a/worker/bin/src/real.rs b/worker/bin/src/real.rs
+index ab0d145c8..e847f2bfe 100644
+--- a/worker/bin/src/real.rs
++++ b/worker/bin/src/real.rs
+@@ -3812,6 +3812,19 @@ fn machine_of(
+             .map(memory_region)
+             .collect(),
+         interrupt_controller: interrupt_controller(placed),
++        borrows: placed.borrows.as_ref().map(|borrows| state::Borrows {
++            most: borrows.most,
++            lenders: borrows.lenders,
++            loans: borrows
++                .loans
++                .iter()
++                .map(|loan| state::Loan {
++                    cpus: loan.cpus,
++                    from: loan.from.as_str().into(),
++                    unguarded: loan.unguarded,
++                })
++                .collect(),
++        }),
+     };
+     (machine, unfilled)
+ }
+diff --git a/worker/bin/src/state.rs b/worker/bin/src/state.rs
+index aeb29721a..1f3c57d2b 100644
+--- a/worker/bin/src/state.rs
++++ b/worker/bin/src/state.rs
+@@ -274,6 +274,29 @@ pub struct Machine {
+     /// gic-v3 for an x86-64 machine, whose vmm takes no other.
+     #[serde(default)]
+     pub interrupt_controller: InterruptController,
++    /// Its room for processors of another worker's, and those it is to borrow
++    /// while it runs; none for a machine made without.
++    #[serde(default)]
++    pub borrows: Option<Borrows>,
++}
++
++/// The processors a machine borrows of other workers (the cluster's Borrows).
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct Borrows {
++    /// How many of one worker it has room for, and of how many at once: fixed for its life.
++    pub most: u32,
++    pub lenders: u32,
++    pub loans: Vec<Loan>,
++}
++
++/// Those of one of them.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct Loan {
++    pub cpus: u32,
++    pub from: NodeName,
++    /// The machine is not kept safe from the loss of that worker.
++    #[serde(default)]
++    pub unguarded: bool,
+ }
+ 
+ /// An arm64 machine's interrupt controller, fixed for its life.
+@@ -2450,6 +2473,7 @@ mod tests {
+ 
+     fn machine(disks: Vec<Disk>) -> Machine {
+         Machine {
++            borrows: None,
+             interrupt_controller: crate::state::InterruptController::GicV3,
+             most: None,
+             shape: Shape {
+diff --git a/worker/bin/src/triggers.rs b/worker/bin/src/triggers.rs
+index a2cd9e0f6..78d8cfb1a 100644
+--- a/worker/bin/src/triggers.rs
++++ b/worker/bin/src/triggers.rs
+@@ -132,6 +132,8 @@ fn subjects(change: &cluster::Change) -> Vec<Subject> {
+         C::WakeMachine(c) => vec![machine(&c.machine)],
+         C::MoveMachine(c) => vec![machine(&c.machine)],
+         C::ResizeMachine(c) => vec![machine(&c.machine)],
++        C::BorrowProcessors(c) => vec![machine(&c.machine)],
++        C::GiveBackProcessors(c) => vec![machine(&c.machine)],
+         C::PlugDevice(c) => vec![machine(&c.machine)],
+         C::UnplugDevice(c) => vec![machine(&c.machine)],
+         C::SetEgress(c) => vec![machine(&c.machine)],
+diff --git a/worker/bin/src/waiting.rs b/worker/bin/src/waiting.rs
+index 05350e5ae..dbe85cbc2 100644
+--- a/worker/bin/src/waiting.rs
++++ b/worker/bin/src/waiting.rs
+@@ -38,6 +38,9 @@ pub enum Source {
+     DiskInUse,
+     /// The vmm refuses the size the state wants the machine to have.
+     Resize,
++    /// The machine does not borrow the processors of another worker the state
++    /// wants it to have yet.
++    Borrow,
+     /// Init could not set some of the variables of the machine's command.
+     Variables,
+     /// A disk's writes wait for room on this worker's own disk, which keeps
+diff --git a/worker/bin/src/work.rs b/worker/bin/src/work.rs
+index 73a0839b7..d2aa757fc 100644
+--- a/worker/bin/src/work.rs
++++ b/worker/bin/src/work.rs
+@@ -3725,6 +3725,7 @@ fn asked_about(asked: &crate::peers::Asked) -> MachineId {
+         Asked::Pushed { request, .. } => MachineId::from(request.machine.as_str()),
+         Asked::Redirect { request, .. } => MachineId::from(request.machine.as_str()),
+         Asked::Carry { request, .. } => MachineId::from(request.machine.as_str()),
++        Asked::Lend { request, .. } => MachineId::from(request.machine.as_str()),
+     }
+ }
+ 
+@@ -4984,6 +4985,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
+                 let done = shared.carried_here(&request);
+                 let _ = carried.send(done.map_err(|error| format!("{error:#}")));
+             }),
++            Asked::Lend { request, at, lent } => Box::pin(async move {
++                let done = shared.lend(request, at).await;
++                let _ = lent.send(done.map_err(|error| format!("{error:#}")));
++            }),
+             Asked::Run {
+                 machine,
+                 sends_again,
+@@ -8780,7 +8785,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+                     }
+                 }
+                 .into(),
+-                boot: Some(fitted_boot(&wanted.boot)),
++                boot: Some(fitted_boot(&boot_of(wanted))),
+                 taps: wanted
+                     .shape
+                     .nets
+@@ -8799,6 +8804,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+                 }),
+                 seen: None,
+                 assets: crate::services::guest::with_parts(assets(&wanted.boot), &services),
++                borrows: wanted
++                    .borrows
++                    .as_ref()
++                    .map_or(0, |borrows| borrows.most * borrows.lenders),
++                lenders: wanted.borrows.as_ref().map_or(0, |borrows| borrows.lenders),
+             }),
+         };
+         (request, services)
+@@ -10100,6 +10110,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+             | Asked::Run { .. }
+             | Asked::Pushed { .. }
+             | Asked::Redirect { .. }
++            | Asked::Lend { .. }
+             | Asked::Carry { .. } => {
+                 bail!(
+                     "a moving machine's last, its run, its disks and its packets are handled by tasks of their own"
+@@ -14010,6 +14021,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+             tracing::info!(%id, %to, within_ms = REPORTS_SETTLING.as_millis(), "this worker's reports before the move are not all agreed in time: the move goes on from the position it has");
+         }
+         let seen_at = self.parts.cluster.position();
++        // Its pages are read while it runs only once all of them are here.
++        self.give_back_first(id).await?;
+         self.progress(id, to, crate::progress::Step::Preparing);
+         let built = self.as_built_for_a_move().await;
+         let _shows = self.shows(id, built.as_ref()).await;
+@@ -16062,6 +16075,21 @@ fn by(boot: &Boot) -> machine::boot::By {
+     }
+ }
+ 
++/// The kernel of a machine that may run on two workers at once, beside the one every
++/// other machine has: built from the same source with guest/linux/straddle.
++const STRADDLING_KERNEL: &str = "bzImage-straddle";
++
++/// What the machine boots.
++fn boot_of(wanted: &Machine) -> Boot {
++    let mut boot = wanted.boot.clone();
++    if wanted.borrows.is_some()
++        && let Boot::Kernel { kernel, .. } = &mut boot
++    {
++        kernel.set_file_name(STRADDLING_KERNEL);
++    }
++    boot
++}
++
+ fn fitted_boot(boot: &Boot) -> vmm::fittings::Boot {
+     match boot {
+         Boot::Kernel {
+@@ -16096,6 +16124,7 @@ mod tests;
+ 
+ mod alter;
+ mod asking;
++mod borrowing;
+ mod built;
+ mod deleting;
+ mod disks;
+diff --git a/worker/bin/src/work/alter.rs b/worker/bin/src/work/alter.rs
+index 0df818581..98a8a0bc1 100644
+--- a/worker/bin/src/work/alter.rs
++++ b/worker/bin/src/work/alter.rs
+@@ -30,6 +30,7 @@ pub struct Altered {
+     /// The memory the machine reached for the memory asked, as this worker
+     /// told the cluster, so that it is told once for each.
+     reached: Option<(u64, u64)>,
++    pub(super) borrowed: super::borrowing::Borrowed,
+     /// The conversation with the storage server the sizes were given on: a
+     /// storage server started again since may not have taken them.
+     conversation: u64,
+@@ -299,6 +300,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+                 waiting::says(id, Source::Resize, format!("{error:#}"));
+             }
+         }
++        match self.borrows(id, wanted).await {
++            Ok(None) => waiting::over(id, Source::Borrow),
++            Ok(Some(why)) => waiting::says(id, Source::Borrow, why),
++            Err(error) => {
++                tracing::warn!(%id, "the machine's processors are not as wanted yet: {error:#}");
++                waiting::says(id, Source::Borrow, format!("{error:#}"));
++            }
++        }
+         Ok(())
+     }
+ 
+@@ -965,39 +974,46 @@ fn resizing_waits(wanted: &Machine) -> Option<String> {
+         .map(|to| format!("it is resized once its move to {to} is over"))
+ }
+ 
++/// A machine that runs, for tests.
++#[cfg(test)]
++pub(super) fn plain() -> Machine {
++    Machine {
++        interrupt_controller: crate::state::InterruptController::GicV3,
++        borrows: None,
++        most: None,
++        shape: crate::state::Shape {
++            cpus: 2,
++            memory: 1 << 30,
++            boot: "root".into(),
++            nets: Vec::new(),
++        },
++        boot: crate::state::Boot::Kernel {
++            kernel: "/kernel".into(),
++            command_line: String::new(),
++            assets: None,
++        },
++        disks: Vec::new(),
++        on: Some(NodeName::from("worker-0")),
++        phase: crate::state::Phase::Running,
++        wanted: crate::state::Phase::Running,
++        from: None,
++        regions: Vec::new(),
++        moving: None,
++        gently: None,
++        held_still_at_most: None,
++        ended: None,
++        arriving: None,
++        begin: None,
++    }
++}
++
+ #[cfg(test)]
+ mod moving_tests {
+     use super::*;
+ 
+     #[test]
+     fn a_machine_that_moves_is_not_resized_until_its_move_is_over() {
+-        let mut machine = Machine {
+-            interrupt_controller: crate::state::InterruptController::GicV3,
+-            most: None,
+-            shape: crate::state::Shape {
+-                cpus: 2,
+-                memory: 1 << 30,
+-                boot: "root".into(),
+-                nets: Vec::new(),
+-            },
+-            boot: crate::state::Boot::Kernel {
+-                kernel: "/kernel".into(),
+-                command_line: String::new(),
+-                assets: None,
+-            },
+-            disks: Vec::new(),
+-            on: Some(NodeName::from("worker-0")),
+-            phase: crate::state::Phase::Running,
+-            wanted: crate::state::Phase::Running,
+-            from: None,
+-            regions: Vec::new(),
+-            moving: None,
+-            gently: None,
+-            held_still_at_most: None,
+-            ended: None,
+-            arriving: None,
+-            begin: None,
+-        };
++        let mut machine = plain();
+         assert_eq!(resizing_waits(&machine), None);
+         machine.moving = Some(NodeName::from("worker-1"));
+         assert_eq!(
+diff --git a/worker/bin/src/work/borrowing.rs b/worker/bin/src/work/borrowing.rs
+new file mode 100644
+index 000000000..52c0c9437
+--- /dev/null
++++ b/worker/bin/src/work/borrowing.rs
+@@ -0,0 +1,478 @@
++//! The processors a machine borrows of other workers (cluster.proto's Borrows),
++//! by both sides: the worker the machine is on has its vmm borrow what the cluster
++//! wants it to, and each of the others lends it a spare vmm and an empty memory of the
++//! machine's size, for as long as the machine is there.
++//!
++//! The vmm outlives a lender that is lost, and the machine with it. It also gives
++//! back what it borrowed before the machine is paused or captured. So this worker
++//! watches what its vmm borrows, and asks for the processors again until each lender
++//! gives them. What is asked of one lender does not touch what another lends.
++
++use std::collections::BTreeMap;
++use std::io::Read as _;
++use std::net::IpAddr;
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use anyhow::{Context, anyhow, ensure};
++use virtax_vmm as vmm;
++
++use super::{Hand, HeldRegion, Shared, caught_up, fresh, guard, refused, seen_now};
++use crate::cluster::Cluster;
++use crate::names::{MachineId, MemoryLayerName, NodeName};
++use crate::proto as wire;
++use crate::state::{Loan, Machine, Phase};
++use crate::vmm::Processes;
++
++/// How long the other worker has to say where it waits, and how long the vmm has
++/// to borrow: each processor starts in the machine first.
++const LENDING: Duration = Duration::from_secs(20);
++/// How long the other worker's server has to take a connection: one that lost its power
++/// takes none, and nothing else is done to the machine while it is waited for.
++const REACHED: Duration = Duration::from_secs(1);
++const BORROWING: Duration = Duration::from_secs(60);
++/// How often the vmm is asked what it borrows, and how long a lending that failed is
++/// not asked for again.
++const LOOKS_AGAIN: Duration = Duration::from_millis(200);
++const ASKS_AGAIN: Duration = Duration::from_secs(5);
++
++/// What the machine's vmm was last asked to borrow, and when it was looked at.
++#[derive(Debug, Default)]
++pub(super) struct Borrowed {
++    asked: Vec<Loan>,
++    looked: Option<Instant>,
++    /// When a worker's lending last failed, and why: said until one goes through.
++    failed: BTreeMap<NodeName, (Instant, String)>,
++    /// The task that watches the vmm while it is to borrow, which ends with this, and of how
++    /// many workers it is to then.
++    watched: Option<(usize, tokio_util::sync::DropGuard)>,
++}
++
++impl Borrowed {
++    /// Why this worker's lending failed, if that was only just.
++    fn failed_lately(&self, from: &NodeName) -> Option<&String> {
++        let (at, why) = self.failed.get(from)?;
++        (at.elapsed() < ASKS_AGAIN).then_some(why)
++    }
++}
++
++/// What the machine is to borrow now: nothing while it moves, whose pages are all to
++/// be on the worker it leaves.
++fn wants(wanted: &Machine) -> Vec<Loan> {
++    wanted
++        .borrows
++        .iter()
++        .filter(|_| wanted.moving.is_none() && wanted.wanted == Phase::Running)
++        .flat_map(|borrows| borrows.loans.iter().cloned())
++        .collect()
++}
++
++/// Whether the vmm, which borrows `now`, has of this worker what is wanted, for what it was
++/// `asked`: a worker started again finds its vmm as it left it, and does not know how that was.
++fn has(now: &[vmm::straddling::Loan], asked: &[Loan], wants: &Loan) -> bool {
++    now.iter()
++        .any(|has| has.from == wants.from.0 && has.processors.len() as u32 == wants.cpus)
++        && asked
++            .iter()
++            .all(|asked| asked.from != wants.from || asked == wants)
++}
++
++fn secret() -> anyhow::Result<Vec<u8>> {
++    let mut bytes = vec![0; 32];
++    std::fs::File::open("/dev/urandom")
++        .and_then(|mut random| random.read_exact(&mut bytes))
++        .context("no random bytes for a secret")?;
++    Ok(bytes)
++}
++
++impl<C: Cluster, P: Processes> Hand<C, P> {
++    /// Has the machine's vmm borrow what the cluster wants it to, or give it back. Says
++    /// why it does not yet, where a lending failed and is not asked for again so soon.
++    pub(super) async fn borrows(
++        &mut self,
++        id: &MachineId,
++        wanted: &Machine,
++    ) -> anyhow::Result<Option<String>> {
++        if wanted.borrows.is_none() {
++            return Ok(None);
++        }
++        let wants = wants(wanted);
++        let Some(running) = self.running.as_mut() else {
++            return Ok(None);
++        };
++        let borrowed = &running.altered.borrowed;
++        let asked = borrowed.asked.clone();
++        let missing = || wants.iter().filter(|loan| !asked.contains(loan));
++        let as_asked = asked.len() == wants.len() && missing().next().is_none();
++        if as_asked && borrowed.looked.is_some_and(|at| at.elapsed() < LOOKS_AGAIN) {
++            return Ok(None);
++        }
++        // Nothing is left to do but what failed a moment ago.
++        if asked.iter().all(|loan| wants.contains(loan))
++            && let Some(why) = missing()
++                .map(|loan| borrowed.failed_lately(&loan.from).cloned())
++                .collect::<Option<Vec<_>>>()
++                .filter(|why| !why.is_empty())
++        {
++            return Ok(Some(why.join("; ")));
++        }
++        let mut orders = running.orders.clone();
++        let now = orders
++            .crossings(vmm::CrossingsRequest {})
++            .await
++            .map_err(refused("say what the machine borrows"))?
++            .into_inner()
++            .loans;
++        let (right, wrong): (Vec<Loan>, Vec<Loan>) = wants
++            .iter()
++            .cloned()
++            .partition(|loan| has(&now, &asked, loan));
++        running.altered.borrowed.looked = Some(Instant::now());
++        running.altered.borrowed.asked.clone_from(&right);
++        running
++            .altered
++            .borrowed
++            .failed
++            .retain(|from, _| wrong.iter().any(|loan| loan.from == *from));
++        for loan in &now {
++            if right.iter().any(|right| right.from.0 == loan.from) {
++                continue;
++            }
++            tracing::info!(%id, processors = ?loan.processors, from = loan.from, "the machine gives back the processors it borrowed");
++            orders
++                .give_back(vmm::GiveBackRequest {
++                    from: Some(loan.from.clone()),
++                })
++                .await
++                .map_err(refused("give back the processors it borrowed"))?;
++        }
++        let mut whole = Ok(None);
++        for loan in wrong {
++            let borrowed = self
++                .running
++                .as_ref()
++                .map(|running| &running.altered.borrowed);
++            if let Some(why) = borrowed.and_then(|borrowed| borrowed.failed_lately(&loan.from)) {
++                whole = whole.map(|_: Option<String>| Some(why.clone()));
++                continue;
++            }
++            let done = self
++                .borrow_from(id, wanted, &loan, &mut orders)
++                .await
++                .with_context(|| {
++                    format!(
++                        "it does not borrow {} processors of {} yet",
++                        loan.cpus, loan.from
++                    )
++                });
++            if let Some(running) = self.running.as_mut() {
++                let borrowed = &mut running.altered.borrowed;
++                match &done {
++                    Ok(()) => {
++                        borrowed.failed.remove(&loan.from);
++                        borrowed.asked.push(loan);
++                    }
++                    Err(error) => {
++                        let why = (Instant::now(), format!("{error:#}"));
++                        borrowed.failed.insert(loan.from, why);
++                    }
++                }
++            }
++            if let Err(error) = done {
++                whole = whole.and(Err(error));
++            }
++        }
++        // The vmm of a worker started again is watched from here on too.
++        let many = self
++            .running
++            .as_ref()
++            .map_or(0, |running| running.altered.borrowed.asked.len());
++        let watched = self
++            .running
++            .as_ref()
++            .and_then(|running| running.altered.borrowed.watched.as_ref())
++            .map_or(0, |(many, _)| *many);
++        if watched != many {
++            let watched = (many > 0).then(|| (many, self.watch(orders, many)));
++            if let Some(running) = self.running.as_mut() {
++                running.altered.borrowed.watched = watched;
++            }
++        }
++        whole
++    }
++
++    /// Wakes the work when the vmm borrows of fewer workers than it is to, `many`: at once, then
++    /// less and less often while that stays so.
++    fn watch(&self, mut orders: crate::vmm::Orders, many: usize) -> tokio_util::sync::DropGuard {
++        let ends = tokio_util::sync::CancellationToken::new();
++        let (ended, wake) = (ends.clone(), self.wake.clone());
++        tokio::spawn(async move {
++            let watching = async {
++                let mut again = LOOKS_AGAIN;
++                loop {
++                    tokio::time::sleep(again).await;
++                    match orders.crossings(vmm::CrossingsRequest {}).await {
++                        Ok(now) if now.get_ref().loans.len() < many => {
++                            if wake.send(()).is_err() {
++                                return;
++                            }
++                            again = (again * 2).min(ASKS_AGAIN);
++                        }
++                        Ok(_) => again = LOOKS_AGAIN,
++                        // The vmm is gone, or answers another worker's program next.
++                        Err(_) => return,
++                    }
++                }
++            };
++            tokio::select! {
++                () = watching => {}
++                () = ended.cancelled() => {}
++            }
++        });
++        ends.drop_guard()
++    }
++
++    async fn borrow_from(
++        &self,
++        id: &MachineId,
++        wanted: &Machine,
++        wants: &Loan,
++        orders: &mut crate::vmm::Orders,
++    ) -> anyhow::Result<()> {
++        let mut peer = self
++            .parts
++            .cluster
++            .peer(&wants.from)
++            .ok_or_else(|| anyhow!("no client reaches it"))?;
++        if let Some(at) = self.parts.cluster.worker_at(&wants.from) {
++            let server = (at, virtax_cluster::ports::WORKERS);
++            tokio::time::timeout(REACHED, tokio::net::TcpStream::connect(server))
++                .await
++                .context("its server does not answer")?
++                .context("its server takes no connection")?;
++        }
++        let secret = secret()?;
++        let seen = seen_now(self.running.as_ref()).await?;
++        let lend = wire::LendRequest {
++            machine: id.0.clone(),
++            from: self.node().0,
++            position: self.parts.cluster.position(),
++            memory: wanted.most().memory,
++            secret: secret.clone(),
++            assets: seen.map(|seen| seen.assets),
++        };
++        let address = tokio::time::timeout(LENDING, peer.lend(lend))
++            .await
++            .context("it does not answer")?
++            .map_err(|status| anyhow!("{}", status.message().to_owned()))?
++            .into_inner()
++            .address;
++        let borrow = vmm::BorrowRequest {
++            address,
++            secret,
++            processors: wants.cpus,
++            unsettled: wants.unguarded,
++            from: wants.from.0.clone(),
++        };
++        let borrowed = tokio::time::timeout(BORROWING, orders.borrow(borrow))
++            .await
++            .context("the vmm does not say whether it does")?
++            .map_err(refused("borrow processors"))?
++            .into_inner()
++            .borrowed;
++        tracing::info!(%id, all_borrowed = ?borrowed, from = %wants.from, "the machine runs on another worker's processors too");
++        Ok(())
++    }
++
++    /// Has the machine give back what it borrows before all of it goes elsewhere.
++    pub(super) async fn give_back_first(&mut self, id: &MachineId) -> anyhow::Result<()> {
++        let Some(running) = self.running.as_mut() else {
++            return Ok(());
++        };
++        if std::mem::take(&mut running.altered.borrowed.asked).is_empty() {
++            return Ok(());
++        }
++        running.altered.borrowed.looked = None;
++        tracing::info!(%id, "the machine gives back the processors it borrowed before it moves");
++        running
++            .orders
++            .give_back(vmm::GiveBackRequest { from: None })
++            .await
++            .map_err(refused("give back the processors it borrowed"))?;
++        Ok(())
++    }
++}
++
++impl<C: Cluster, P: Processes> Shared<C, P> {
++    /// Lends a machine of another worker's a vmm here, which waits for it at an
++    /// address of this host's, `at`. The cluster has agreed the lending first.
++    pub(super) async fn lend(
++        self: &Arc<Self>,
++        request: wire::LendRequest,
++        at: IpAddr,
++    ) -> anyhow::Result<String> {
++        let id = MachineId::from(request.machine.as_str());
++        let from = NodeName::from(request.from.as_str());
++        ensure!(
++            self.parts.cluster.held().is_none(),
++            "this worker cannot follow the cluster, so it lends no processors"
++        );
++        caught_up(&*self.parts.cluster, request.position).await;
++        let state = self.parts.cluster.state();
++        let agreed = state.machines.get(&id).is_some_and(|machine| {
++            machine.on.as_ref() == Some(&from)
++                && wants(machine).iter().any(|loan| loan.from == self.node())
++        });
++        ensure!(
++            agreed,
++            "the cluster has not agreed that {id} borrows of this worker"
++        );
++        let seen = match &request.assets {
++            None => None,
++            Some(assets) => Some(self.assets_of(&from, assets).await?),
++        };
++        let (socket, mut orders) = self.spare().await?;
++        let taken = guard::Taken::new(
++            socket,
++            Arc::clone(&self.parts.processes),
++            Arc::clone(&self.gate),
++        );
++        let name = fresh(&format!("lent-{id}"));
++        let own = MemoryLayerName::from(name.as_str());
++        let made = self.parts.memory.create(request.memory, &[], &own)?;
++        let region = HeldRegion {
++            name: made.name,
++            at: 0,
++            size: request.memory,
++            under: made.under,
++            own: made.own,
++            unsure: false,
++        };
++        let lent = async {
++            self.parts.memory.map(&region.name, &name, 0)?;
++            let answer = orders
++                .lend(vmm::LendRequest {
++                    at: std::net::SocketAddr::new(at, 0).to_string(),
++                    secret: request.secret,
++                    memory: name.clone(),
++                    seen,
++                })
++                .await
++                .map_err(refused("lend processors"))?;
++            anyhow::Ok(answer.into_inner().address)
++        }
++        .await;
++        let shared = Arc::clone(self);
++        let ending = async move {
++            if let Err(error) = taken.end().await {
++                tracing::error!(%id, "a vmm that lent a machine processors is not ended: {error:#}");
++            }
++            shared.parts.memory.unmap(&name);
++            shared.let_go_of(&id, &[region]).await;
++        };
++        let address = match lent {
++            Ok(address) => address,
++            Err(error) => {
++                ending.await;
++                return Err(error);
++            }
++        };
++        let machine = request.machine;
++        tracing::info!(machine, %from, address, "this worker lends a machine processors");
++        tokio::spawn(async move {
++            // Answered once it is over, whichever side ended it.
++            let over = orders.lent(vmm::LentRequest {}).await;
++            tracing::info!(
++                machine,
++                failed = over.is_err(),
++                "a machine is no longer lent processors here"
++            );
++            ending.await;
++        });
++        Ok(address)
++    }
++
++    /// The very assets the machine sees where it is, as a file on this worker.
++    async fn assets_of(&self, from: &NodeName, assets: &str) -> anyhow::Result<vmm::Seen> {
++        let name = assets.parse()?;
++        let kept = virtax_vmm::assets::seen::kept(&self.parts.processes.assets(), &name);
++        if !kept.exists() {
++            self.fetch_assets(from, true, assets)
++                .await
++                .with_context(|| format!("the assets the machine sees do not come from {from}"))?;
++        }
++        Ok(vmm::Seen {
++            assets: assets.to_owned(),
++            file: kept.display().to_string(),
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn loan(from: &str, cpus: u32) -> Loan {
++        Loan {
++            cpus,
++            from: NodeName::from(from),
++            unguarded: false,
++        }
++    }
++
++    fn machine(loans: Option<Vec<Loan>>) -> Machine {
++        Machine {
++            borrows: loans.map(|loans| crate::state::Borrows {
++                most: 4,
++                lenders: 2,
++                loans,
++            }),
++            ..super::super::alter::plain()
++        }
++    }
++
++    #[test]
++    fn a_machine_borrows_while_it_runs_and_does_not_move() {
++        let two = || vec![loan("worker-1", 2), loan("worker-3", 4)];
++        assert_eq!(wants(&machine(None)), []);
++        assert_eq!(wants(&machine(Some(Vec::new()))), []);
++        assert_eq!(wants(&machine(Some(two()))), two());
++        let mut moves = machine(Some(two()));
++        moves.moving = Some(NodeName::from("worker-2"));
++        assert_eq!(wants(&moves), []);
++        let mut stops = machine(Some(two()));
++        stops.wanted = Phase::Stopped;
++        assert_eq!(wants(&stops), []);
++    }
++
++    #[test]
++    fn what_it_has_of_one_worker_is_right_whatever_it_has_of_another() {
++        let now = [
++            vmm::straddling::Loan {
++                from: "worker-1".into(),
++                processors: vec![4, 5],
++            },
++            vmm::straddling::Loan {
++                from: "worker-3".into(),
++                processors: vec![8],
++            },
++        ];
++        // As a worker started again sees it: how the vmm was asked it does not know.
++        assert!(has(&now, &[], &loan("worker-1", 2)));
++        assert!(!has(&now, &[], &loan("worker-3", 2)));
++        assert!(!has(&now, &[], &loan("worker-2", 2)));
++        let unguarded = Loan {
++            unguarded: true,
++            ..loan("worker-1", 2)
++        };
++        assert!(!has(&now, &[loan("worker-1", 2)], &unguarded));
++        assert!(has(&now, &[loan("worker-3", 4)], &loan("worker-1", 2)));
++    }
++
++    #[test]
++    fn no_two_lendings_have_the_same_secret() {
++        let (one, other) = (secret().unwrap(), secret().unwrap());
++        assert_eq!((one.len(), other.len()), (32, 32));
++        assert_ne!(one, other);
++    }
++}
+diff --git a/worker/bin/src/work/runs.rs b/worker/bin/src/work/runs.rs
+index aef661907..b9a9a1805 100644
+--- a/worker/bin/src/work/runs.rs
++++ b/worker/bin/src/work/runs.rs
+@@ -391,6 +391,7 @@ mod tests {
+ 
+     fn machine(on: &str, arriving: Option<&str>) -> crate::state::Machine {
+         crate::state::Machine {
++            borrows: None,
+             interrupt_controller: crate::state::InterruptController::GicV3,
+             most: None,
+             shape: crate::state::Shape {
+diff --git a/worker/bin/src/work/tests.rs b/worker/bin/src/work/tests.rs
+index da7eba68b..1f9e43dff 100644
+--- a/worker/bin/src/work/tests.rs
++++ b/worker/bin/src/work/tests.rs
+@@ -4869,6 +4869,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
+             state.machines.insert(
+                 "n".into(),
+                 Machine {
++                    borrows: None,
+                     interrupt_controller: crate::state::InterruptController::GicV3,
+                     most: None,
+                     shape: Shape {
+@@ -5121,6 +5122,7 @@ fn a_warm_volume_no_machine_here_uses_is_idle() {
+ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
+     let mut state = State::new(64 * MIB, Vec::new());
+     let machine = |on: Option<&str>, wanted: Phase| Machine {
++        borrows: None,
+         interrupt_controller: crate::state::InterruptController::GicV3,
+         most: None,
+         shape: Shape {
+@@ -8433,6 +8435,7 @@ fn a_move_carries_each_net_with_its_own_scope_and_never_guesses_one() {
+         routes: Vec::new(),
+     };
+     let machine = Machine {
++        borrows: None,
+         interrupt_controller: crate::state::InterruptController::GicV3,
+         most: None,
+         shape: Shape {
+@@ -9383,6 +9386,7 @@ fn a_point_ready_before_it_is_taken_holds_up_no_freeze_and_no_move() {
+     state.machines.insert(
+         "m".into(),
+         Machine {
++            borrows: None,
+             interrupt_controller: crate::state::InterruptController::GicV3,
+             most: None,
+             shape: Shape {
+diff --git a/worker/bin/src/work/tests/back.rs b/worker/bin/src/work/tests/back.rs
+index 82d264ea2..325592609 100644
+--- a/worker/bin/src/work/tests/back.rs
++++ b/worker/bin/src/work/tests/back.rs
+@@ -545,6 +545,7 @@ async fn a_report_of_a_machine_on_another_worker_is_refused_by_the_apply_and_by_
+             state.machines.insert(
+                 MachineId::from("mch_back"),
+                 crate::state::Machine {
++                    borrows: None,
+                     interrupt_controller: crate::state::InterruptController::GicV3,
+                     most: None,
+                     shape: Shape {
+@@ -793,6 +794,7 @@ async fn a_waiting_line_of_the_worker_a_machine_arrives_from_is_taken_from_the_f
+             state.machines.insert(
+                 MachineId::from("mch_back"),
+                 crate::state::Machine {
++                    borrows: None,
+                     interrupt_controller: crate::state::InterruptController::GicV3,
+                     most: None,
+                     shape: Shape {
+diff --git a/worker/bin/src/work/tests/ended.rs b/worker/bin/src/work/tests/ended.rs
+index 4f3282db5..59851d734 100644
+--- a/worker/bin/src/work/tests/ended.rs
++++ b/worker/bin/src/work/tests/ended.rs
+@@ -303,6 +303,7 @@ fn an_end_and_the_machine_stopping_in_either_order_end_as_the_record_has_it() {
+                 state.machines.insert(
+                     "m".into(),
+                     Machine {
++                        borrows: None,
+                         interrupt_controller: crate::state::InterruptController::GicV3,
+                         most: None,
+                         shape: Shape {
+diff --git a/worker/bin/src/work/tests/giving_up.rs b/worker/bin/src/work/tests/giving_up.rs
+index 5fb55bf87..2507897fa 100644
+--- a/worker/bin/src/work/tests/giving_up.rs
++++ b/worker/bin/src/work/tests/giving_up.rs
+@@ -424,6 +424,7 @@ async fn a_layer_a_coming_machine_needs_is_not_forgotten_while_its_regions_are_m
+             state.machines.insert(
+                 id.clone(),
+                 Machine {
++                    borrows: None,
+                     interrupt_controller: crate::state::InterruptController::GicV3,
+                     most: None,
+                     shape: Shape {
+diff --git a/worker/bin/src/work/tests/handover.rs b/worker/bin/src/work/tests/handover.rs
+index 382a8d9a3..2b4def5d9 100644
+--- a/worker/bin/src/work/tests/handover.rs
++++ b/worker/bin/src/work/tests/handover.rs
+@@ -1116,6 +1116,8 @@ async fn only_the_hand_over_gives_the_machines_address_to_the_worker_it_moves_to
+ #[tokio::test]
+ async fn the_worker_a_machine_moves_to_is_told_how_its_vmm_here_has_it_built() {
+     let built = vmm::AsBuilt {
++        borrows: 0,
++        lenders: 0,
+         memory: 64 * MIB,
+         room_cpus: 2,
+         room_memory: 128 * MIB,
+diff --git a/worker/bin/src/work/tests/let_go.rs b/worker/bin/src/work/tests/let_go.rs
+index 6771d21fd..8d7bbe6aa 100644
+--- a/worker/bin/src/work/tests/let_go.rs
++++ b/worker/bin/src/work/tests/let_go.rs
+@@ -90,6 +90,7 @@ impl Alone {
+                 state.machines.insert(
+                     id.clone(),
+                     Machine {
++                        borrows: None,
+                         interrupt_controller: crate::state::InterruptController::GicV3,
+                         most: None,
+                         shape: Shape {
+diff --git a/worker/bin/src/work/tests/machines.rs b/worker/bin/src/work/tests/machines.rs
+index 96f93f3f7..cd2f987d5 100644
+--- a/worker/bin/src/work/tests/machines.rs
++++ b/worker/bin/src/work/tests/machines.rs
+@@ -801,6 +801,7 @@ fn lone_machine(state: &mut State, id: &str, point: Option<&str>) {
+     state.machines.insert(
+         machine,
+         Machine {
++            borrows: None,
+             interrupt_controller: crate::state::InterruptController::GicV3,
+             most: None,
+             shape: Shape {
+@@ -871,6 +872,7 @@ fn the_same_begin_encoded_in_another_order_is_the_same_thing_asked() {
+     let other: Vec<u8> = b.iter().chain(&a).copied().collect();
+     assert_ne!(one, other, "the bytes differ");
+     let machine = |begin: Vec<u8>| Machine {
++        borrows: None,
+         interrupt_controller: crate::state::InterruptController::GicV3,
+         most: None,
+         shape: Shape {
+diff --git a/worker/bin/src/work/tests/one_place.rs b/worker/bin/src/work/tests/one_place.rs
+index 47b144202..68d3461ad 100644
+--- a/worker/bin/src/work/tests/one_place.rs
++++ b/worker/bin/src/work/tests/one_place.rs
+@@ -324,6 +324,7 @@ fn a_start_from_regions_recorded_twice_over_three_captures_makes_none_uncertain(
+ pub(super) fn on_a_worker(regions: Vec<Region>) -> crate::state::Machine {
+     use crate::state::{Boot, InterruptController, Phase, Shape};
+     crate::state::Machine {
++        borrows: None,
+         interrupt_controller: InterruptController::GicV3,
+         most: None,
+         shape: Shape {
+diff --git a/worker/try/stand-in/src/worker.rs b/worker/try/stand-in/src/worker.rs
+index 779621047..7a218e18c 100644
+--- a/worker/try/stand-in/src/worker.rs
++++ b/worker/try/stand-in/src/worker.rs
+@@ -436,6 +436,8 @@ impl Worker {
+                     interrupt_controller: virtax_vmm::proto::saved::InterruptController::GicV3
+                         .into(),
+                     seen: None,
++                    borrows: 0,
++                    lenders: 0,
+                     boot: Some(vmm::fittings::Boot::Kernel(vmm::KernelBoot {
+                         kernel: self.config.kernel.display().to_string(),
+                         command_line: format!(
+-- 
+2.41.0.windows.3
+

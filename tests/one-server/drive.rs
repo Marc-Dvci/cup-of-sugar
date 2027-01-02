@@ -47,6 +47,9 @@ enum Does {
         /// How many processors it has room to borrow.
         #[arg(long, default_value_t = 0)]
         borrows: u32,
+        /// Of how many lenders at once, an equal share of them of each.
+        #[arg(long, default_value_t = 1)]
+        lenders: u32,
         #[arg(long)]
         tap: Option<String>,
         #[arg(long, default_value = "192.168.77.2")]
@@ -67,8 +70,15 @@ enum Does {
         processors: u32,
         #[arg(long)]
         unsettled: bool,
+        /// The lender's name.
+        #[arg(long, default_value = "away")]
+        from: String,
     },
-    GiveBack,
+    /// To one lender, or to all.
+    GiveBack {
+        #[arg(long)]
+        from: Option<String>,
+    },
     Crossings,
     Resize {
         cpus: u32,
@@ -141,6 +151,7 @@ async fn main() -> anyhow::Result<()> {
             cpus,
             most,
             borrows,
+            lenders,
             tap,
             address,
             words,
@@ -198,6 +209,7 @@ async fn main() -> anyhow::Result<()> {
                         .collect(),
                     memory: Some(memory),
                     borrows,
+                    lenders,
                     files: vec![File {
                         block: "root".into(),
                         file: root,
@@ -233,6 +245,7 @@ async fn main() -> anyhow::Result<()> {
             secret: digits,
             processors,
             unsettled,
+            from,
         } => {
             let straddling = vmm
                 .borrow(BorrowRequest {
@@ -240,6 +253,7 @@ async fn main() -> anyhow::Result<()> {
                     secret: secret(&digits)?,
                     processors,
                     unsettled,
+                    from,
                 })
                 .await?
                 .into_inner();
@@ -249,8 +263,8 @@ async fn main() -> anyhow::Result<()> {
                 began.elapsed()
             );
         }
-        Does::GiveBack => {
-            vmm.give_back(GiveBackRequest {}).await?;
+        Does::GiveBack { from } => {
+            vmm.give_back(GiveBackRequest { from }).await?;
             println!("given back in {:?}", began.elapsed());
         }
         Does::Crossings => {

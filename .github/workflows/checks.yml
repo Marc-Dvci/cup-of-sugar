@@ -3,12 +3,12 @@ on: [push, public, workflow_dispatch]
 permissions:
   contents: read
 env:
-  VIRTAX: f7d0ce586aff58cce5ab99763cbe4f42e5c55f2f
+  VIRTAX: ffa62d95155b3dc170f036f0379750c07e4de904
   ZIG: zig-x86_64-linux-0.17.1
   ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
 jobs:
   rules:
-    name: every state of the page rules, and thirteen broken rules
+    name: every state of the page rules, with one lender and with two, and nineteen mistakes
     if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
@@ -20,6 +20,8 @@ jobs:
           sudo tar -xJf zig.tar.xz -C /usr/local/lib && sudo ln -s "/usr/local/lib/$ZIG/zig" /usr/local/bin/zig
       - run: tests/broken-rules.sh source/worker/kernel/zig/protocol.zig
       - run: zig test source/worker/kernel/zig/Keeping.zig
+      - name: What changed in a page, told and made again, on 300,000 pages
+        run: gcc -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -o changes source/worker/kernel/tests/changes.c && ./changes
   patches:
     name: the patches on Virtax, and the VMM's tests on KVM
     if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
@@ -42,7 +44,7 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo test --package virtax-vmm --lib --no-run
           program=$(cargo test --package virtax-vmm --lib --no-run --message-format=json 2>/dev/null | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1)
-          cd worker/vmm && sudo "$program" --include-ignored straddle
+          cd worker/vmm && sudo modprobe tls && sudo "$program" --include-ignored straddle
   first-writes:
     name: unmaps for 4,096 first writes (${{ matrix.tree }})
     if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
@@ -52,7 +54,7 @@ jobs:
         include:
           - { tree: "0.1.23", commit: f7d0ce586aff58cce5ab99763cbe4f42e5c55f2f, unmaps: 4096 }
           - { tree: "main of 29 December", commit: 8e08ce98fc357c2dd5872b840cc93d31c9cedfe9, unmaps: 4096 }
-          - { tree: "0.1.23 with patch 0001", commit: f7d0ce586aff58cce5ab99763cbe4f42e5c55f2f, patch: patches/0001-*.patch, unmaps: 0 }
+          - { tree: "0.1.23 with patch 0001", commit: f7d0ce586aff58cce5ab99763cbe4f42e5c55f2f, patch: tests/first-write-0.1.23.patch, unmaps: 0 }
           - { tree: "0.1.26", commit: e16fa162809ef631bdc10aac1d9501f014ade150, unmaps: 4096 }
           - { tree: "0.1.26 with three lines changed", commit: e16fa162809ef631bdc10aac1d9501f014ade150, patch: tests/zero-page-0.1.26.patch, unmaps: 0 }
     runs-on: ubuntu-24.04

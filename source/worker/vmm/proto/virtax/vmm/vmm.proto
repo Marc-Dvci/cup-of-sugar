@@ -1,0 +1,427 @@
+syntax = "proto3";
+
+package virtax.vmm;
+
+import "virtax/machine/machine.proto";
+import "virtax/vmm/saved.proto";
+
+service Vmm {
+  rpc Holding(HoldingRequest) returns (HoldingAnswer);
+  rpc Hold(HoldRequest) returns (Spare);
+  rpc Take(TakeRequest) returns (Busy);
+  rpc Start(StartRequest) returns (Busy);
+  rpc Prepare(PrepareRequest) returns (Busy);
+  rpc Restore(RestoreRequest) returns (Busy);
+  rpc Throttle(ThrottleRequest) returns (Busy);
+  rpc Stop(StopRequest) returns (Busy);
+  rpc Pause(PauseRequest) returns (Busy);
+  rpc Resume(ResumeRequest) returns (Busy);
+  rpc Save(SaveRequest) returns (Saved);
+  rpc Resize(ResizeRequest) returns (Busy);
+  rpc Plug(PlugRequest) returns (Busy);
+  rpc Unplug(UnplugRequest) returns (Busy);
+  rpc Changes(ChangesRequest) returns (stream ChangesAnswer);
+  rpc Console(stream ConsoleRequest) returns (stream Characters);
+  rpc Call(stream CallRequest) returns (stream Characters);
+  rpc Gain(GainRequest) returns (Busy);
+  rpc Seen(SeenRequest) returns (Seen);
+  rpc Telemetry(TelemetryRequest) returns (stream TelemetryBatch);
+  // Straddling: a spare vmm lends a machine of another server processors, and
+  // the machine's own borrows them and gives them back. On x86-64 alone.
+  rpc Lend(LendRequest) returns (LendAnswer);
+  // Answered once this vmm lends nothing more, whichever side ended it: at once
+  // when it lends nothing.
+  rpc Lent(LentRequest) returns (LentAnswer);
+  rpc Borrow(BorrowRequest) returns (Straddling);
+  rpc GiveBack(GiveBackRequest) returns (Busy);
+  rpc Crossings(CrossingsRequest) returns (Straddling);
+}
+
+message LendRequest {
+  // Where the machine's home is to come: an address of this server and a port,
+  // 0 for any.
+  string at = 1;
+  // What it shows to be let in: 32 bytes made for this lending alone.
+  bytes secret = 2;
+  // The host module's memory the machine's pages come to, as large as the
+  // machine's and empty.
+  string memory = 3;
+  // The very assets the machine sees at home, when it has any.
+  optional Seen seen = 4;
+}
+
+message LendAnswer {
+  string address = 1;
+}
+
+message LentRequest {}
+
+message LentAnswer {}
+
+message BorrowRequest {
+  string address = 1;
+  bytes secret = 2;
+  // How many processors the machine has more from now on, which run there: of
+  // those it has room to borrow (Fittings.borrows).
+  uint32 processors = 3;
+  // The machine does not settle: quicker where its processors share much, and
+  // lost with the lending server.
+  bool unsettled = 4;
+  // The lending server's name: one lends a machine processors once at a time.
+  string from = 5;
+}
+
+message GiveBackRequest {
+  // The server they are given back to: every one that lends any when unset.
+  optional string from = 1;
+}
+
+message CrossingsRequest {}
+
+// A machine that straddles more servers than one, and what crossed between them since it
+// does, counted at its home.
+message Straddling {
+  // One server that lends it processors, and which.
+  message Loan {
+    string from = 1;
+    repeated uint32 processors = 2;
+  }
+  // The processors that run on other servers; none for a machine that is all
+  // here, with nothing else said.
+  repeated uint32 borrowed = 1;
+  // Pages that came home and that went, and accesses at home that waited for one.
+  uint64 pages_in = 2;
+  uint64 pages_out = 3;
+  uint64 waits = 4;
+  uint64 waited_us = 5;
+  // Settlements, and the pages they brought home.
+  uint64 settled = 6;
+  uint64 settled_pages = 7;
+  repeated Loan loans = 8;
+}
+
+message TelemetryRequest {
+  bool traces = 1;
+  bool logs = 2;
+}
+
+message TelemetryBatch {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_TRACES = 1;
+    KIND_LOGS = 2;
+  }
+  Kind kind = 1;
+  bytes bytes = 2;
+}
+
+message HoldingRequest {
+  // Say, with how the machine is built, the MSRs its state carries (msrs):
+  // asked for a move only, since the first time a vmm reads them takes a
+  // processor of a machine of its own. A vmm of a build before says none.
+  bool msrs = 1;
+}
+
+message Spare {
+  // arm64: every interrupt controller this host's KVM gives a machine, as the
+  // vmm finds it by asking KVM to make each in test; none on x86-64.
+  repeated virtax.vmm.saved.InterruptController interrupt_controllers = 1;
+}
+
+message Busy {
+  virtax.machine.Machine holding = 1;
+  virtax.machine.Phase phase = 2;
+  uint64 boots = 3;
+  // What the machine is built as, while this vmm has it built: what a vmm a
+  // move goes to prepares it as.
+  AsBuilt built = 4;
+  // Whether the machine is prepared and waits for its state.
+  bool prepared = 5;
+  // The blocks whose link to the storage server went down while the machine
+  // ran and that the vmm could not get back; none in a sound machine.
+  repeated string lost = 6;
+  // The devices the machine itself set up so that they cannot run, each by
+  // its kind and name such as net eth0, which wait for the machine to reset
+  // them; none in a sound machine. The machine runs on with them.
+  repeated string reset = 7;
+  // Why the machine's last run ended by itself, by a fault or by switching
+  // itself off, in the vmm's words, while the machine is stopped after it;
+  // none once it boots again, and none from a vmm of an older build.
+  optional string why_ended = 8;
+  // Whether that end was a fault, which why_ended says; false for a machine
+  // that switched itself off, and from a vmm of an older build.
+  bool faulted = 9;
+  // The machine was restored from a state taken without the hypervisor it
+  // runs itself (saved.State.taken_without_hypervisor), and no whole save of
+  // it was made since: its worker says so on it. False from a vmm of an
+  // older build.
+  bool restored_without_hypervisor = 10;
+}
+
+// What a vmm builds a machine as; a saved state only fits a machine built
+// the same.
+message AsBuilt {
+  uint64 memory = 1;
+  uint32 room_cpus = 2;
+  uint64 room_memory = 3;
+  uint32 queues = 4;
+  repeated uint32 present = 5;
+  bool reporting = 6;
+  // Each disk's device, by the block's name, and its count of queues.
+  repeated BlockQueues blocks = 7;
+  // The name of the assets the machine sees, when it has any.
+  optional string assets = 8;
+  // What the machine's processors show it of themselves, kept from where it
+  // started: each leaf's register's bits it may use, as "leaf 0x7.0 Ecx
+  // 0x80" joined by ", ". Empty from a vmm that does not say: then it is not
+  // compared before the restore.
+  string shown = 9;
+  // The MSRs the machine's state carries when it is saved where it runs: a
+  // worker whose KVM does not take each of them cannot restore it. Said only
+  // in the answer to a Holding that asks for them. Empty from a vmm that does
+  // not say, and on arm64: then they are not compared before the restore.
+  repeated uint32 msrs = 10;
+  // x86-64: the VMX capabilities (MSRs 0x480 to 0x493) of the host the
+  // machine runs on, by value, where the machine is shown VMX: what a
+  // hypervisor it runs itself was given, and what a worker it moves to must
+  // give alike for the nested state its processors may hold to be taken
+  // there. Said with `msrs`; empty where the machine is not shown VMX, from a
+  // vmm that does not say, and on arm64.
+  repeated virtax.vmm.saved.Msr vmx = 11;
+  // The newest version of the saved state the machine's state may be saved
+  // in: 2 once its processors were seen to hold a hypervisor it runs itself
+  // (x86-64; sampled as they run, and kept with the machine wherever it runs
+  // on), 1 otherwise. A worker whose vmm reads only older versions cannot
+  // take it. Said with `msrs`; 0 from a vmm that does not say, read as 1.
+  uint32 saved_in = 12;
+  // How many of its room's last processors it only ever borrows from another
+  // server, and of how many servers at once: 0 is 1.
+  uint32 borrows = 13;
+  uint32 lenders = 14;
+}
+
+message BlockQueues {
+  string name = 1;
+  uint32 queues = 2;
+}
+
+message PrepareRequest {
+  virtax.machine.Machine machine = 1;
+  Fittings fittings = 2;
+  AsBuilt built = 3;
+}
+
+message RestoreRequest {
+  bytes state = 1;
+  optional bool paused = 2;
+}
+
+message ThrottleRequest {
+  // The part of the time the machine's processors run: just above 0 to 1.
+  double share = 1;
+}
+
+message NotAsBuilt {
+  AsBuilt prepared = 1;
+}
+
+message HoldingAnswer {
+  oneof holding {
+    Spare spare = 1;
+    Busy busy = 2;
+  }
+}
+
+message KernelBoot {
+  string kernel = 1;
+  string command_line = 2;
+  optional string initramfs = 3;
+}
+
+message FirmwareBoot {
+  string firmware = 1;
+}
+
+message Tap {
+  string net = 1;
+  string tap = 2;
+  optional uint32 largest = 3;
+}
+
+message Assets {
+  repeated string from = 1;
+}
+
+message File {
+  string block = 1;
+  string file = 2;
+}
+
+message Fittings {
+  oneof boot {
+    KernelBoot kernel = 1;
+    FirmwareBoot firmware = 2;
+  }
+  repeated Tap taps = 3;
+  optional string memory = 4;
+  repeated File files = 5;
+  optional Saved state = 6;
+  optional Assets assets = 7;
+  optional Seen seen = 8;
+  // arm64: the machine's interrupt controller; unset is gic-v3, as every
+  // arm64 machine had before. A vmm refuses one its host's KVM does not give.
+  virtax.vmm.saved.InterruptController interrupt_controller = 9;
+  // How many processors the machine may borrow from other servers at once,
+  // beside the most of its own: 0 for a machine that never straddles two. Fixed
+  // for its life, as its most is.
+  uint32 borrows = 10;
+  // Of how many servers at once, an equal share of them of each: 0 is 1.
+  uint32 lenders = 11;
+}
+
+message TakeRequest {
+  virtax.machine.Machine machine = 1;
+  Fittings fittings = 2;
+}
+
+message HoldRequest {
+  repeated string taps = 1;
+}
+
+message StartRequest {
+  optional bool paused = 1;
+}
+
+message StopRequest {
+  optional double grace = 1;
+}
+
+message PauseRequest {
+  // The machine is held still for a moment (a point taken of it, a move):
+  // it is running to whoever calls it, so a call asked until its resume
+  // waits for it and is carried then, never refused for its phase.
+  bool still = 1;
+}
+
+message ResumeRequest {}
+
+message SaveRequest {
+  // A processor caught in system management mode while it holds a
+  // hypervisor the machine runs itself, which KVM cannot be given back
+  // whole, is saved without that hypervisor's state: where false (as from a
+  // worker that does not say), such a save is refused (HeldInSmm).
+  bool without_hypervisor = 1;
+}
+
+message Saved {
+  bytes bytes = 1;
+}
+
+message ResizeRequest {
+  optional uint32 cpus = 1;
+  optional uint64 memory = 2;
+}
+
+message PlugBlock {
+  virtax.machine.Block block = 1;
+  optional string file = 2;
+}
+
+message PlugNet {
+  virtax.machine.Net net = 1;
+  string tap = 2;
+}
+
+message PlugRequest {
+  oneof plug {
+    PlugBlock block = 1;
+    PlugNet net = 2;
+  }
+}
+
+message UnplugRequest {
+  oneof unplug {
+    string block = 1;
+    string net = 2;
+  }
+}
+
+message ChangesRequest {}
+
+message ChangesAnswer {
+  oneof holding {
+    Spare spare = 1;
+    Busy busy = 2;
+  }
+}
+
+message ConsoleRequest {
+  Characters typed = 1;
+}
+
+message Characters {
+  bytes bytes = 1;
+}
+
+message CallRequest {
+  string method = 1;
+  Characters said = 2;
+}
+
+message GainRequest {
+  string file = 1;
+  string at = 2;
+}
+
+message Occupied {}
+
+message Unoccupied {}
+
+message NoAssets {}
+
+message SeenRequest {}
+
+message Seen {
+  string assets = 1;
+  string file = 2;
+}
+
+// This host's processors lack what the machine's processors show it.
+// An unplug the machine's guest did not let go of in time (arm64): the device
+// stays the machine's, whole, and may be asked for again.
+message NotGivenUp {
+  string name = 1;
+}
+
+message CannotShow {
+  // Each thing the machine was shown that this host cannot show.
+  repeated string lacks = 1;
+}
+
+// A register of the machine's state, named, that this host's KVM does not
+// take: no state of the machine runs on this host as it is.
+message NotTaken {
+  string register = 1;
+}
+
+// A save refused because a processor of the machine is in system
+// management mode while it holds a hypervisor the machine runs itself: it
+// may be asked again, or asked without that hypervisor.
+message HeldInSmm {}
+
+message OtherAssets {
+  string taken = 1;
+  optional string handed = 2;
+}
+
+message AlreadyThere {
+  string at = 1;
+}
+
+message BadPlace {
+  string at = 1;
+}
+
+message AssetsFull {
+  string at = 1;
+}

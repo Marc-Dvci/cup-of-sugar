@@ -30,7 +30,7 @@ use crate::proto::saved::{self, settled};
 use crate::vm::arch;
 use crate::vm::bus::lock;
 use crate::vm::places::{Access, Space};
-use crate::vm::vcpu::{Buses, Gate, Reach, Vcpu, settle as finish};
+use crate::vm::vcpu::{Buses, Gate, Reach, Vcpu, finish};
 
 fn interrupt(id: u8, vector: u8) -> settled::Asked {
     settled::Asked {
@@ -221,17 +221,16 @@ impl Settler {
 
     /// Processor `id` reaches for a device, whose answer `answer` waits for: home
     /// hears of it with what the processor was when it did. A write is done by then
-    /// as far as the processor knows; of a read it has not begun.
+    /// as far as the processor knows; of a read it has not begun. Gives what was found,
+    /// and the next part of the access, if it has one.
     pub fn reach(
         &self,
         id: u8,
         vcpu: &mut VcpuFd,
         access: &Access,
         answer: impl FnOnce() -> Option<Vec<u8>>,
-    ) -> anyhow::Result<Option<Vec<u8>>> {
-        if access.write {
-            finish(vcpu);
-        }
+    ) -> anyhow::Result<(Option<Vec<u8>>, Option<Access>)> {
+        let next = access.write.then(|| finish(vcpu)).flatten();
         let inside = &self.inside[usize::from(id)];
         *lock(inside) = Some(arch::save_moment(vcpu, &self.host)?);
         // Asked for before the processor rests, so that no settlement has it past the
@@ -241,7 +240,7 @@ impl Settler {
         let answered = answer();
         self.gate.go_on(usize::from(id));
         *lock(inside) = None;
-        Ok(answered)
+        Ok((answered, next))
     }
 
     /// Processor `id` has been held still: it reads itself on its own thread, so that
@@ -254,9 +253,11 @@ impl Settler {
         *lock(&self.read[id]) = arch::save_registers(vcpu, &self.host).ok();
     }
 
-    /// None of the processors runs: `id` reads what others may have changed of it, on its
-    /// own thread as well.
+    /// None of the processors runs: `id` reads what others may have changed of it, and what
+    /// it wrote, on its own thread as well.
     pub fn look(&self, id: usize, vcpu: &VcpuFd) {
+        // One that cannot be taken is taken again, and says why, in the settlement.
+        let _ = self.written.as_ref().map(|written| written.take_of(id));
         *lock(&self.looked[id]) = self.looks(id, vcpu).ok();
     }
 

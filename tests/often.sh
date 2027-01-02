@@ -1,6 +1,6 @@
 #!/bin/bash
 # often.sh MACHINE [ROUNDS] [CPUS]: MACHINE, under sixteen video encoders and check.c, borrows CPUS processors ROUNDS times, guarded or not, and each time gives them back or, guarded, loses its
-# lender. After every round it must answer, have the kernel it had, with nothing to complain of, and the checker must have found nothing. `jobs.sh prepare` has run in it. vx is signed in, and
+# lender. After every round it must answer, have the kernel it had, with nothing to complain of, and the checker must have found nothing. It has 16 GB, for the encoders and their films, and `jobs.sh prepare` has run in it. vx is signed in, and
 # WORKER_1 and WORKER_2 say how ssh reaches the two workers' hosts, where the lender's vmm is killed.
 set -u; cd "$(dirname "$0")"; vx=vx; m=$1 rounds=${2:-20} n=${3:-8}; gcc -O2 -w -static -pthread -o check check.c; gcc -O2 -w -static -o meter meter.c
 kill='for p in $(pgrep -x virtax-vmm); do names=$(cat /proc/$p/task/*/comm); case "$names" in *virtax-cpu-*virtax-lent*|*virtax-lent*virtax-cpu-*) sudo kill -9 $p && k=1;; esac; done; [ -n "$k" ]'

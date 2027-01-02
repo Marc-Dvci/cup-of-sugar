@@ -2,6 +2,10 @@
  * The link of a memory that lies on two hosts (zig/Straddle.zig): what each may
  * do with every page, the messages about them, and the faults that wait.
  *
+ * At home a memory may have several, each to another host that knows of home alone. They are in a
+ * list that is read under a page's bucket, and changed under the module's lock: one taken out
+ * of it is let go of only once every bucket was free since.
+ *
  * A straddling memory has a few TCP connections to the other host, made and
  * trusted by whoever hands them over. A page's messages all go by one of them,
  * so that they arrive in the order they were sent: but for what away asks, which has
@@ -12,16 +16,20 @@
  *
  * Where the memory settles, away keeps account of the pages that change. While its
  * vmm has the machine's processors there held still it tells those pages from the
- * rest, and once they run again it copies and sends them all. Home
- * keeps what comes apart, link by link, until every link has said that the
- * settlement is whole, and only then takes it: a link that ends before leaves home
- * with the settlement before, and nothing of this one.
+ * rest, and what changed in them. Home keeps what comes apart, link by link, until every
+ * link that brings settlements has said that this one is whole, and only then takes it: a link
+ * that ends before leaves home with the settlement before, and nothing of this one.
  *
- * A page that settled before is sent as the words that changed in it since: away keeps
- * what it sent last, and home's own copy is as it was then. Before home keeps them apart
- * it looks whether the page has the sum with them that it had where they were told: a
- * page that would not be as it was sent ends the link, and home goes on from the
- * settlement before.
+ * Settlements have links of their own, where there are enough: a settlement may be tens of
+ * megabytes, and a page that home asks for, which away only read, is not to wait behind
+ * them. So an answer about a page says in which settlement the page was told last, and
+ * home leaves it until that one is its own.
+ *
+ * A page is told as the words that changed in it since home had it last (changes.h): away
+ * keeps it as home gave it, or as it told it last, and home's own copy is as it was then. Both keep a sum of it, and
+ * before a settlement is whole home looks whether every page would come out with the sum it is
+ * told with: a page that would not ends the link, and home goes on from the settlement
+ * before.
  */
 #include <linux/bitops.h>
 #include <linux/delay.h>
@@ -32,6 +40,7 @@
 #include <linux/kthread.h>
 #include <linux/ktime.h>
 #include <linux/net.h>
+#include <linux/prefetch.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -43,6 +52,7 @@
 
 #include "abi.h"
 #include "virtax.h"
+#include "changes.h"
 
 /* protocol.zig's kinds and rights, as they are sent. */
 #define VIRTAX_ASK 1
@@ -53,7 +63,10 @@
 #define VIRTAX_FLUSHED 0x41
 /* All of a settlement has been said on this link: `page` says which it is. */
 #define VIRTAX_WHOLE 0x42
-#define VIRTAX_SETTLED 7
+/* Pages of a settlement, each a struct virtax_record. */
+#define VIRTAX_CHUNK 0x43
+#define VIRTAX_LEFT 4
+#define VIRTAX_BACK 5
 
 /* protocol.zig's Settling. */
 #define VIRTAX_NEVER 0
@@ -64,14 +77,8 @@
 #define VIRTAX_BYTES 1
 #define VIRTAX_MARKS 2
 #define VIRTAX_ZEROS 3
-/* Of a page that settles: the words that changed since it last did. */
-#define VIRTAX_CHANGES 4
-
-#define VIRTAX_WORDS (PAGE_SIZE / sizeof(u64))
-/* So many words say which of a page's changed, a bit for each. */
-#define VIRTAX_WHICH (VIRTAX_WORDS / 64)
-/* With more than this many changed, the page is sent whole. */
-#define VIRTAX_CHANGES_MOST (VIRTAX_WORDS * 3 / 4)
+/* As much as one message of a settlement has at most. */
+#define VIRTAX_CHUNK_BYTES (64U << 10)
 /* So many pages are kept as they were sent at most: a GiB. */
 #define VIRTAX_KEPT_MOST (1ULL << (30 - PAGE_SHIFT))
 
@@ -82,18 +89,15 @@ struct virtax_said {
 	__le64 page;
 	/*
 	 * Of VIRTAX_TAKE and VIRTAX_SWEEP: which others of the 64 pages around `page` it is about too, a bit
-	 * for each. With VIRTAX_CHANGES: the sum of the whole page.
+	 * for each. Of VIRTAX_LEFT and VIRTAX_BACK: the settlement the page was told in last.
 	 */
 	__le64 also;
 	u8 kind;
 	u8 right;
-	/*
-	 * What comes with it: nothing (0), zeros, or the page's bytes or marks after it. Or its changes: a bit
-	 * for each of its words, and those that changed.
-	 */
+	/* What comes with it: nothing (0), zeros, or the page's bytes or marks after it. */
 	u8 content;
 	u8 reserved;
-	/* Of VIRTAX_WHOLE: the bytes of the settlement's state after it. With VIRTAX_CHANGES: of the words. */
+	/* Of VIRTAX_WHOLE: the bytes of the settlement's state after it. Of VIRTAX_CHUNK: of its records. */
 	__le32 size;
 } __packed;
 
@@ -101,11 +105,9 @@ struct virtax_going {
 	struct list_head list;
 	struct virtax_said said;
 	struct page *page;
-	/* What was sent of the page last, if it is to go as its changes: from then on, the words that did. */
-	struct page *before;
-	u64 changed[VIRTAX_WHICH];
-	/* Of VIRTAX_WHOLE: the settlement's state. */
+	/* Of VIRTAX_WHOLE: the settlement's state. Of VIRTAX_CHUNK: its records, in a room that is used again or not. */
 	void *state;
+	bool room;
 	/* How much of it the connection has taken. */
 	u32 taken;
 #ifdef VIRTAX_TEST_HOOKS
@@ -113,18 +115,27 @@ struct virtax_going {
 #endif
 };
 
-/*
- * A page that settled, kept apart by home until the settlement is whole: all of it, or its
- * changes, a bit for each of its words and then those that changed. Or a page away owes home.
- */
-struct virtax_apart {
+/* A page away owes home. */
+struct virtax_owed {
 	struct list_head list;
 	u64 offset;
-	struct page *page;
-	bool changes;
-	u64 changed[];
 };
 
+/* A chunk of a settlement, kept apart by home until that is whole. */
+struct virtax_chunk {
+	struct list_head list;
+	struct work_struct work;
+	struct virtax_link *link;
+	u32 size;
+	u8 bytes[] __aligned(8);
+};
+
+/* An answer about a page that came before the settlement it was told in. */
+struct virtax_early {
+	struct list_head list;
+	struct virtax_said said;
+	struct page *page;
+};
 
 /* A whole settlement's state, for home's vmm. */
 struct virtax_state {
@@ -148,8 +159,14 @@ struct virtax_link {
 	u32 refusals;
 #endif
 	struct completion flushed;
-	/* Home: what this link brought of the settlement that is not whole yet. */
+	/*
+	 * Home: what this link brought of the settlement that is not whole yet, how many chunks of it are
+	 * looked at or put in place now, and what was wrong with one.
+	 */
 	struct list_head apart;
+	atomic_t working;
+	int wrong;
+	wait_queue_head_t rested;
 };
 
 /* A message left for later, or an ask parked until this host has its answer. */
@@ -169,6 +186,8 @@ struct virtax_late {
 struct virtax_straddle {
 	struct kref refs;
 	void *memory;
+	/* The next of the memory's. */
+	struct virtax_straddle *next;
 	bool home;
 	bool broken;
 	bool ending;
@@ -192,8 +211,13 @@ struct virtax_straddle {
 	u64 *groups;
 	u64 users[VIRTAX_USERS];
 	u32 count;
-	/* How many of the links have pages, and the word that a settlement is whole. */
+	/*
+	 * How many of the links have pages, from the first; and those that have settlements, from `tells`
+	 * on: others, when there are enough.
+	 */
 	u32 paged;
+	u32 tells;
+	u32 telling;
 	struct virtax_link links[VIRTAX_MOST_LINKS];
 	wait_queue_head_t waits[1 << VIRTAX_WAITS_BITS];
 	spinlock_t late_lock;
@@ -231,11 +255,17 @@ struct virtax_straddle {
 	 * those that stay open, in how many it did not, and what was sent of it last.
 	 */
 	u32 *changed_in;
+	/* Where pages are logged: the settlement each was looked at for last. */
+	u32 *looked_in;
 	u8 *times;
 	struct xarray sent;
-	/* Where pages are logged: what was sent of each last, while it is away's to write; and of how many. */
+	/* Where pages are logged: each as home had it last, while it is away's to write; and of how many. */
 	struct page **kept;
 	atomic64_t keeps;
+	/* Both: the sum of each page as home had it last, 0 while nobody reckoned it. */
+	u64 *sums;
+	/* That of a page of zeros. */
+	u64 zeros;
 	/*
 	 * Home: how many links have said all of the next settlement, the last that is whole,
 	 * how many links still put it in place, and the states of settlements untaken.
@@ -245,14 +275,66 @@ struct virtax_straddle {
 	atomic_t takers;
 	wait_queue_head_t whole_wait;
 	struct list_head told;
+	/* Home: answers about pages of a settlement that is not its own yet. */
+	struct list_head early;
 	atomic_t ended;
-	atomic64_t counts[VIRTAX_COUNTS];
+	/* Apart from what whoever counts also reads. */
+	atomic64_t counts[VIRTAX_COUNTS] ____cacheline_aligned_in_smp;
 };
 
 static struct workqueue_struct *virtax_rest;
 /* Copying and sending: the machine waits for both. */
 static struct workqueue_struct *virtax_side_by_side;
+/* Home: looking at what settled, and putting it in place. */
+static struct workqueue_struct *virtax_taking;
 static struct kmem_cache *virtax_goings;
+
+/*
+ * Room for the chunks of settlements, used again: many kernels clear what they allocate, and
+ * to clear 64 KiB takes longer than to fill them.
+ */
+#define VIRTAX_ROOM (sizeof(struct virtax_chunk) + VIRTAX_CHUNK_BYTES)
+#define VIRTAX_ROOMS_MOST 512
+
+static DEFINE_SPINLOCK(virtax_rooms_lock);
+static LIST_HEAD(virtax_rooms);
+static u32 virtax_rooms_kept;
+
+static void *virtax_room_get(void)
+{
+	struct list_head *room = NULL;
+
+	spin_lock(&virtax_rooms_lock);
+	if (!list_empty(&virtax_rooms)) {
+		room = virtax_rooms.next;
+		list_del(room);
+		virtax_rooms_kept--;
+	}
+	spin_unlock(&virtax_rooms_lock);
+	return room ?: kvmalloc(VIRTAX_ROOM, GFP_KERNEL | __GFP_NOFAIL);
+}
+
+static void virtax_room_put(void *room)
+{
+	spin_lock(&virtax_rooms_lock);
+	if (virtax_rooms_kept < VIRTAX_ROOMS_MOST) {
+		list_add((struct list_head *)room, &virtax_rooms);
+		virtax_rooms_kept++;
+		room = NULL;
+	}
+	spin_unlock(&virtax_rooms_lock);
+	kvfree(room);
+}
+
+static void virtax_rooms_free(void)
+{
+	struct list_head *room, *next;
+
+	list_for_each_safe(room, next, &virtax_rooms)
+		kvfree(room);
+	INIT_LIST_HEAD(&virtax_rooms);
+	virtax_rooms_kept = 0;
+}
 
 static void virtax_count(struct virtax_straddle *straddle, u32 which, u64 by)
 {
@@ -262,6 +344,16 @@ static void virtax_count(struct virtax_straddle *straddle, u32 which, u64 by)
 bool virtax_straddle_is_home(void *of)
 {
 	return ((struct virtax_straddle *)of)->home;
+}
+
+void *virtax_straddle_next(void *of)
+{
+	return smp_load_acquire(&((struct virtax_straddle *)of)->next);
+}
+
+void virtax_straddle_set_next(void *of, void *next)
+{
+	smp_store_release(&((struct virtax_straddle *)of)->next, next);
 }
 
 bool virtax_straddle_is_broken(void *of)
@@ -340,6 +432,7 @@ static void virtax_straddle_free(struct kref *refs)
 		if (straddle->kept[offset])
 			put_page(straddle->kept[offset]);
 	kvfree(straddle->kept);
+	kvfree(straddle->sums);
 	kvfree(straddle->states);
 	kvfree(straddle->seen);
 	kvfree(straddle->groups);
@@ -347,6 +440,7 @@ static void virtax_straddle_free(struct kref *refs)
 	kvfree(straddle->changed[0]);
 	kvfree(straddle->changed[1]);
 	kvfree(straddle->changed_in);
+	kvfree(straddle->looked_in);
 	kvfree(straddle->times);
 	xa_for_each(&straddle->sent, offset, sent)
 		put_page(sent);
@@ -483,12 +577,18 @@ static struct virtax_link *virtax_link_for_ask(struct virtax_straddle *straddle,
 	return &straddle->links[straddle->count - 1];
 }
 
+/* How much a message counts for among those that wait: a page's as one, a chunk as what it has. */
+static u32 virtax_going_weight(const struct virtax_going *going)
+{
+	return 1 + le32_to_cpu(going->said.size) / SZ_1K;
+}
+
 static void virtax_link_add(struct virtax_link *link, struct virtax_going *going)
 {
 #ifdef VIRTAX_TEST_HOOKS
 	going->refused = false;
 #endif
-	atomic_inc(&link->queued);
+	atomic_add(virtax_going_weight(going), &link->queued);
 	spin_lock(&link->lock);
 	list_add_tail(&going->list, &link->going);
 	spin_unlock(&link->lock);
@@ -507,27 +607,8 @@ static void virtax_link_queue(struct virtax_link *link, u64 page, u8 kind, u8 ri
 		.content = content,
 	};
 	going->page = bytes;
-	going->before = NULL;
 	going->state = NULL;
-	going->taken = 0;
-	virtax_link_add(link, going);
-}
-
-/* A page of a settlement: `before` is what home has of it, NULL when that is not known, and is taken over. */
-static void virtax_link_queue_settled(struct virtax_link *link, u64 page, u8 right, u8 content, struct page *bytes,
-				      struct page *before)
-{
-	struct virtax_going *going = kmem_cache_alloc(virtax_goings, GFP_KERNEL | __GFP_NOFAIL);
-
-	going->said = (struct virtax_said){
-		.page = cpu_to_le64(page),
-		.kind = VIRTAX_SETTLED,
-		.right = right,
-		.content = content,
-	};
-	going->page = bytes;
-	going->before = before;
-	going->state = NULL;
+	going->room = false;
 	going->taken = 0;
 	virtax_link_add(link, going);
 }
@@ -560,113 +641,52 @@ static struct virtax_going *virtax_link_next(struct virtax_link *link, bool *mor
 	return going;
 }
 
+static void virtax_going_free(struct virtax_going *going)
+{
+	if (going->page)
+		put_page(going->page);
+	if (going->room)
+		virtax_room_put(going->state);
+	else
+		kvfree(going->state);
+	kmem_cache_free(virtax_goings, going);
+}
+
 static void virtax_link_sent(struct virtax_link *link, struct virtax_going *going)
 {
 	spin_lock(&link->lock);
 	list_del(&going->list);
 	spin_unlock(&link->lock);
-	if (going->page)
-		put_page(going->page);
-	if (going->before)
-		put_page(going->before);
-	kvfree(going->state);
-	kmem_cache_free(virtax_goings, going);
-	atomic_dec(&link->queued);
+	atomic_sub(virtax_going_weight(going), &link->queued);
+	virtax_going_free(going);
 }
 
-/* A sum in which every word of the page counts, and where it stands: with these changes, if there are any. */
-static __always_inline u64 virtax_sum(const u64 *words, const u64 *changed)
+/* Makes the changes `told` in the page: nobody else reads or writes it. */
+void virtax_straddle_change(struct page *page, const void *told)
 {
-	const u64 *next = changed + VIRTAX_WHICH;
-	u64 sums[4] = { 1, 2, 3, 4 };
-	u32 at, of;
-
-	for (at = 0; at < VIRTAX_WORDS; at += ARRAY_SIZE(sums)) {
-		u32 which = changed ? changed[at / 64] >> (at % 64) : 0;
-
-		for (of = 0; of < ARRAY_SIZE(sums); of++) {
-			u64 word = which >> of & 1 ? *next++ : words[at + of];
-
-			sums[of] = (rol64(sums[of], 29) ^ word) * 0x9e3779b97f4a7c15ULL;
-		}
-	}
-	return sums[0] ^ rol64(sums[1], 17) ^ rol64(sums[2], 31) ^ rol64(sums[3], 47);
-}
-
-/* Makes the changes in the page: nobody else reads or writes it. */
-void virtax_straddle_change(struct page *page, const u64 *changed)
-{
-	const u64 *next = changed + VIRTAX_WHICH;
 	u64 *words = kmap_local_page(page);
-	u32 of;
 
-	for (of = 0; of < VIRTAX_WHICH; of++) {
-		u64 which = changed[of];
-
-		for (; which; which &= which - 1)
-			words[of * 64 + __ffs64(which)] = *next++;
-	}
+	if (((const struct virtax_told_page *)told)->how == VIRTAX_TOLD_WORDS)
+		memset(words, 0, PAGE_SIZE);
+	virtax_told_make(told, words);
 	kunmap_local(words);
-}
-
-/*
- * Has the page go as the words that changed since it went last, unless they are too many.
- * They take the place of what was sent then, which nobody else has: that went before, by
- * the same link.
- */
-static void virtax_going_changes(struct virtax_straddle *straddle, struct virtax_going *going)
-{
-	const u64 *words = kmap_local_page(going->page);
-	u64 *before = kmap_local_page(going->before);
-	u32 at, count = 0;
-	u64 sum = 0;
-
-	memset(going->changed, 0, sizeof(going->changed));
-	for (at = 0; at < VIRTAX_WORDS; at++) {
-		u64 differs = words[at] != before[at];
-
-		going->changed[at / 64] |= differs << (at % 64);
-		before[count] = words[at];
-		count += differs;
-	}
-	if (count <= VIRTAX_CHANGES_MOST)
-		sum = virtax_sum(words, NULL);
-	kunmap_local(before);
-	kunmap_local(words);
-	if (count > VIRTAX_CHANGES_MOST) {
-		put_page(going->before);
-		going->before = NULL;
-		return;
-	}
-	going->said.content = VIRTAX_CHANGES;
-	going->said.also = cpu_to_le64(sum);
-	going->said.size = cpu_to_le32(count * sizeof(u64));
-	virtax_count(straddle, VIRTAX_COUNT_SENT_CHANGES, 1);
 }
 
 /* Sends what is left of one message: 0 once all of it is taken. */
 static int virtax_link_send_one(struct virtax_link *link, struct virtax_going *going, int flags)
 {
 	struct msghdr message = { .msg_flags = flags | MSG_NOSIGNAL };
-	struct kvec parts[3];
-	struct page *page;
+	u32 size = going->page ? PAGE_SIZE : le32_to_cpu(going->said.size);
+	u32 whole = sizeof(going->said) + size;
+	struct kvec parts[2];
 	void *bytes = NULL;
-	u32 whole, size;
 	int count = 0;
 	int sent;
 
-	/* Once: what was sent before is gone then. */
-	if (going->before && going->said.content != VIRTAX_CHANGES)
-		virtax_going_changes(link->straddle, going);
-	page = going->before ?: going->page;
-	size = page && !going->before ? PAGE_SIZE : le32_to_cpu(going->said.size);
 	parts[count++] = (struct kvec){ &going->said, sizeof(going->said) };
-	if (going->before)
-		parts[count++] = (struct kvec){ going->changed, sizeof(going->changed) };
-	whole = sizeof(going->said) + size + (going->before ? sizeof(going->changed) : 0);
 	if (size) {
-		if (page)
-			bytes = kmap_local_page(page);
+		if (going->page)
+			bytes = kmap_local_page(going->page);
 		parts[count++] = (struct kvec){ bytes ?: going->state, size };
 	}
 	iov_iter_kvec(&message.msg_iter, ITER_SOURCE, parts, count, whole);
@@ -775,61 +795,234 @@ void virtax_straddle_send(void *of, u64 offset, u32 kind, u32 right, u32 content
 		virtax_count(straddle, right == 1 ? VIRTAX_COUNT_FOR_READ : VIRTAX_COUNT_FOR_WRITE, 1);
 }
 
-/*
- * Keeps what is sent of a page now, none of it for zeros, and returns what was kept: what home
- * has, once all that was said before has come to it. NULL when that is not known, or when it
- * is of this very settlement, which home does not have yet. Under the page's bucket.
- */
-static struct page *virtax_straddle_keep(struct virtax_straddle *straddle, u64 offset, struct page *sent)
+/* The page is away's to write no more, and home may change it; or it is all zeros now. Under its bucket. */
+void virtax_straddle_forget(void *of, u64 offset)
 {
-	unsigned long round = READ_ONCE(straddle->round) + 1;
-	struct page *before;
+	struct virtax_straddle *straddle = of;
+	struct page *kept = straddle->kept ? straddle->kept[offset] : NULL;
+
+	if (!kept)
+		return;
+	straddle->kept[offset] = NULL;
+	atomic64_dec(&straddle->keeps);
+	put_page(kept);
+}
+
+/* Room to keep a page as it is told now, or NULL: then it is told whole each time. */
+static struct page *virtax_straddle_keep(struct virtax_straddle *straddle, u64 offset, struct page *of)
+{
+	struct page *kept;
 
 	if (!straddle->kept)
 		return NULL;
-	before = straddle->kept[offset];
-	if (sent && !before && atomic64_inc_return(&straddle->keeps) > VIRTAX_KEPT_MOST) {
-		atomic64_dec(&straddle->keeps);
-		return NULL;
-	}
-	if (!sent && before)
-		atomic64_dec(&straddle->keeps);
-	if (sent) {
-		get_page(sent);
-		set_page_private(sent, round);
-	}
-	straddle->kept[offset] = sent;
-	if (before && page_private(before) == round) {
-		put_page(before);
-		return NULL;
-	}
-	return before;
+	if (atomic64_inc_return(&straddle->keeps) > VIRTAX_KEPT_MOST)
+		goto none;
+	/* Beside the machine's own, in the memory of the same processors: the two are compared. */
+	kept = alloc_pages_node(page_to_nid(of), GFP_HIGHUSER | __GFP_NOWARN, 0);
+	if (!kept)
+		goto none;
+	straddle->kept[offset] = kept;
+	return kept;
+none:
+	atomic64_dec(&straddle->keeps);
+	return NULL;
 }
 
-/* The page is away's to write no more: home may change it. Under its bucket. */
-void virtax_straddle_forget(void *of, u64 offset)
-{
-	struct page *before = virtax_straddle_keep(of, offset, NULL);
-
-	if (before)
-		put_page(before);
-}
-
-/* A page of the settlement under way, `copy` of it, NULL for zeros. Under its bucket. */
-void virtax_straddle_send_settled(void *of, u64 offset, u32 right, u32 content, struct page *copy)
+/*
+ * A program here is about to write a page for the first time since home gave it: home's own
+ * copy is the same, and it can be told by what changes from now on. Under its bucket.
+ */
+void virtax_straddle_same(void *of, u64 offset, struct page *page)
 {
 	struct virtax_straddle *straddle = of;
-	struct page *before = virtax_straddle_keep(straddle, offset, copy);
+	struct page *kept;
 
-	if (before && !copy) {
-		put_page(before);
-		before = NULL;
+	/* Of a page of zeros home has nothing: what comes into it is told by itself. */
+	if (!straddle->kept || straddle->kept[offset] || virtax_page_is_zero(page))
+		return;
+	kept = virtax_straddle_keep(straddle, offset, page);
+	if (!kept)
+		return;
+	copy_highpage(kept, page);
+	set_page_private(kept, 0);
+	straddle->sums[offset] = 0;
+}
+
+/*
+ * Whether the page, NULL for zeros, is as home was told it last, or gave it. Under its
+ * bucket, and nothing here can write it any more.
+ */
+bool virtax_straddle_is_told(void *of, u64 offset, struct page *page)
+{
+	struct virtax_straddle *straddle = of;
+	struct page *kept = straddle->kept ? straddle->kept[offset] : NULL;
+
+	return kept && page && virtax_page_is_same(page, kept);
+}
+
+/* The page is compared with what is kept of it soon: that is most likely not in any cache. */
+void virtax_straddle_soon(void *of, u64 offset)
+{
+	struct virtax_straddle *straddle = of;
+	struct page *kept = straddle->kept ? READ_ONCE(straddle->kept[offset]) : NULL;
+	u32 at;
+
+	if (kept)
+		for (at = 0; at < 4 * L1_CACHE_BYTES; at += L1_CACHE_BYTES)
+			prefetch(page_address(kept) + at);
+}
+
+/* The settlement the page was told in last, 0 for none. Under its bucket. */
+u64 virtax_straddle_told_in(void *of, u64 offset)
+{
+	struct virtax_straddle *straddle = of;
+
+	return straddle->changed_in ? straddle->changed_in[offset] : 0;
+}
+
+/* Home gives a page away to be written: what its sum was is no longer said. */
+void virtax_straddle_unsum(void *of, u64 offset)
+{
+	struct virtax_straddle *straddle = of;
+
+	if (straddle->sums)
+		straddle->sums[offset] = 0;
+}
+
+/*
+ * Writes down what the page is now, NULL for zeros, at `record`: by what changed in it since
+ * it was told last, when home has it as it was then. That was not in this very settlement,
+ * which home does not have yet. Returns how many bytes that took, 0 when nothing changed
+ * and home has it as it is. Under the page's bucket, and nothing writes the page.
+ */
+static u32 virtax_straddle_record(struct virtax_straddle *straddle, struct virtax_record *record, u64 offset,
+				  struct page *page, u32 *changes)
+{
+	unsigned long round = straddle->round + 1;
+	struct page *kept;
+	const u64 *is;
+	u64 *was, sum;
+	u32 size = 0;
+
+	if (!page || virtax_page_is_zero(page)) {
+		straddle->changed_in[offset] = round;
+		virtax_straddle_forget(straddle, offset);
+		return virtax_record_zeros(record, offset);
 	}
-	virtax_link_queue_settled(virtax_link_of(straddle, offset), offset, right,
-				  copy || content != VIRTAX_BYTES ? content : VIRTAX_ZEROS, copy, before);
-	virtax_count(straddle, VIRTAX_COUNT_SENT, 1);
-	if (copy)
-		virtax_count(straddle, VIRTAX_COUNT_SENT_PAGES, 1);
+	kept = straddle->kept ? straddle->kept[offset] : NULL;
+	is = kmap_local_page(page);
+	if (!kept || page_private(kept) != round) {
+		u32 how = kept ? VIRTAX_TOLD_CHANGES : VIRTAX_TOLD_WORDS;
+
+		kept = kept ?: virtax_straddle_keep(straddle, offset, page);
+		if (kept) {
+			was = kmap_local_page(kept);
+			if (how == VIRTAX_TOLD_WORDS)
+				memset(was, 0, PAGE_SIZE);
+			if (how == VIRTAX_TOLD_WORDS || !straddle->sums[offset])
+				straddle->sums[offset] = virtax_page_sum(was);
+			size = virtax_record_changes(record, offset, is, was, &straddle->sums[offset], how);
+			kunmap_local(was);
+			if (how == VIRTAX_TOLD_CHANGES && size == sizeof(*record)) {
+				kunmap_local(is);
+				return 0;
+			}
+			set_page_private(kept, round);
+			*changes += size && how == VIRTAX_TOLD_CHANGES;
+		}
+	} else {
+		/* Told twice in one settlement: whole, as home has nothing of the first yet. */
+		was = kmap_local_page(kept);
+		memcpy(was, is, PAGE_SIZE);
+		kunmap_local(was);
+		straddle->sums[offset] = virtax_page_sum(is);
+	}
+	straddle->changed_in[offset] = round;
+	if (!size) {
+		sum = kept ? straddle->sums[offset] : virtax_page_sum(is);
+		size = virtax_record_bytes(record, offset, is, sum);
+	}
+	kunmap_local(is);
+	return size;
+}
+
+/* Who tells many pages of a settlement: a chunk that is being filled for each link that has them. */
+struct virtax_teller {
+	struct virtax_straddle *straddle;
+	struct virtax_going *open[VIRTAX_MOST_LINKS];
+	/* Counted here, and all at once at the end: many tell at the same time. */
+	u32 sent;
+	u32 pages;
+	u32 changes;
+};
+
+/* With room for many records, or for one. */
+static struct virtax_going *virtax_chunk_going(bool many)
+{
+	struct virtax_going *going = kmem_cache_alloc(virtax_goings, GFP_KERNEL | __GFP_NOFAIL);
+
+	*going = (struct virtax_going){
+		.said.kind = VIRTAX_CHUNK,
+		.state = many ? virtax_room_get() : kvmalloc(VIRTAX_RECORD_MOST, GFP_KERNEL | __GFP_NOFAIL),
+		.room = many,
+	};
+	return going;
+}
+
+/* A chunk is full, or the last: it goes at once, while others are filled. One with nothing in it does not. */
+static void virtax_chunk_goes(struct virtax_link *link, struct virtax_going *going)
+{
+	if (!going->said.size) {
+		virtax_going_free(going);
+		return;
+	}
+	virtax_link_add(link, going);
+	queue_work(virtax_side_by_side, &link->rest);
+}
+
+static void virtax_teller_done(struct virtax_teller *teller)
+{
+	u32 at;
+
+	virtax_count(teller->straddle, VIRTAX_COUNT_SENT, teller->sent);
+	virtax_count(teller->straddle, VIRTAX_COUNT_SENT_PAGES, teller->pages);
+	virtax_count(teller->straddle, VIRTAX_COUNT_SENT_CHANGES, teller->changes);
+
+	for (at = 0; at < teller->straddle->telling; at++) {
+		if (teller->open[at])
+			virtax_chunk_goes(&teller->straddle->links[teller->straddle->tells + at], teller->open[at]);
+		teller->open[at] = NULL;
+	}
+}
+
+/*
+ * Tells home what a page of the settlement under way is, NULL for zeros: in a chunk of the
+ * teller's, or by itself when there is none. Under its bucket, and nothing writes it.
+ */
+void virtax_straddle_tell_page(void *of, u64 offset, struct page *page, void *by)
+{
+	struct virtax_straddle *straddle = of;
+	struct virtax_teller alone = { .straddle = straddle };
+	struct virtax_teller *teller = by ?: &alone;
+	u32 at = (offset >> 6) % straddle->telling;
+	struct virtax_link *link = &straddle->links[straddle->tells + at];
+	struct virtax_going *going = teller->open[at];
+	u32 has, more;
+
+	if (going && le32_to_cpu(going->said.size) + VIRTAX_RECORD_MOST > VIRTAX_CHUNK_BYTES) {
+		virtax_chunk_goes(link, going);
+		going = NULL;
+	}
+	if (!going)
+		going = virtax_chunk_going(by);
+	has = le32_to_cpu(going->said.size);
+	more = virtax_straddle_record(straddle, going->state + has, offset, page, &teller->changes);
+	going->said.size = cpu_to_le32(has + more);
+	teller->open[at] = going;
+	teller->sent += more != 0;
+	teller->pages += more && page;
+	if (!by)
+		virtax_teller_done(teller);
 }
 
 void virtax_straddle_pump(void *of, u64 offset)
@@ -839,6 +1032,12 @@ void virtax_straddle_pump(void *of, u64 offset)
 	virtax_link_pump(virtax_link_of(straddle, offset));
 	if (!straddle->home)
 		virtax_link_pump(&straddle->links[straddle->count - 1]);
+}
+
+/* As virtax_straddle_pump, for whoever holds a lock: another thread sends it. */
+void virtax_straddle_pump_soon(void *of, u64 offset)
+{
+	queue_work(virtax_side_by_side, &virtax_link_of(of, offset)->rest);
 }
 
 void virtax_straddle_drain(void *of)
@@ -908,6 +1107,17 @@ void virtax_straddle_unpark(void *of, u64 offset)
 	spin_unlock(&straddle->late_lock);
 	if (found)
 		virtax_late_tell(straddle);
+}
+
+/* One of the memory's other links is no more: whatever waited for a page of it looks again. */
+void virtax_straddle_unpark_all(void *of)
+{
+	struct virtax_straddle *straddle = of;
+
+	spin_lock(&straddle->late_lock);
+	list_splice_tail_init(&straddle->parked, &straddle->late);
+	spin_unlock(&straddle->late_lock);
+	virtax_late_tell(straddle);
 }
 
 /* The late message due first, and when, or NULL. */
@@ -1024,9 +1234,9 @@ void virtax_straddle_keep_sent(void *of, u64 offset, struct page *sent)
 void virtax_straddle_owes(void *of, u64 offset)
 {
 	struct virtax_straddle *straddle = of;
-	struct virtax_apart *owed = kmalloc(sizeof(*owed), GFP_KERNEL | __GFP_NOFAIL);
+	struct virtax_owed *owed = kmalloc(sizeof(*owed), GFP_KERNEL | __GFP_NOFAIL);
 
-	*owed = (struct virtax_apart){ .offset = offset };
+	*owed = (struct virtax_owed){ .offset = offset };
 	spin_lock(&straddle->late_lock);
 	list_add_tail(&owed->list, &straddle->owed);
 	spin_unlock(&straddle->late_lock);
@@ -1053,7 +1263,8 @@ static bool virtax_straddle_is_wanted(struct virtax_straddle *straddle)
 static int virtax_straddle_finish(struct virtax_straddle *straddle)
 {
 	u32 *groups = straddle->changed[straddle->noting ^ 1];
-	struct virtax_apart *owed, *next;
+	struct virtax_teller teller = { .straddle = straddle };
+	struct virtax_owed *owed, *next;
 	LIST_HEAD(answered);
 	int error = 0;
 	u32 at;
@@ -1064,10 +1275,10 @@ static int virtax_straddle_finish(struct virtax_straddle *straddle)
 	for (at = 0; at < straddle->cut_groups && !error && !READ_ONCE(straddle->broken); at++) {
 		u64 first = (u64)groups[at] << 6;
 
-		error = virtax_straddle_copy_group(straddle->memory, straddle, first);
-		virtax_straddle_pump(straddle, first);
+		error = virtax_straddle_copy_group(straddle->memory, straddle, first, &teller);
 		cond_resched();
 	}
+	virtax_teller_done(&teller);
 	if (error || READ_ONCE(straddle->broken)) {
 		/* Half a settlement is none: home goes on from the one before. */
 		kvfree(straddle->cut_state);
@@ -1076,9 +1287,9 @@ static int virtax_straddle_finish(struct virtax_straddle *straddle)
 		return error ?: -EPIPE;
 	}
 	straddle->round++;
-	for (at = 0; at < straddle->paged; at++)
-		virtax_link_queue_whole(&straddle->links[at], straddle->round, at ? NULL : straddle->cut_state,
-					at ? 0 : straddle->cut_size);
+	for (at = 0; at < straddle->telling; at++)
+		virtax_link_queue_whole(&straddle->links[straddle->tells + at], straddle->round,
+					at ? NULL : straddle->cut_state, at ? 0 : straddle->cut_size);
 	straddle->cut_state = NULL;
 	WRITE_ONCE(straddle->settling, false);
 	/* Pairs with the lock under which a page is owed: from here on none is for want of this. */
@@ -1126,54 +1337,133 @@ int virtax_straddle_wanted(void *of)
 	return READ_ONCE(straddle->broken) ? -EPIPE : 0;
 }
 
-/* At most so many copy what was written side by side, one for so many pages; each takes a few at a time. */
-#define VIRTAX_COPIERS 12
-#define VIRTAX_COPIES 96
-#define VIRTAX_COPIES_AT_ONCE 16
+/*
+ * At most so many tell what was written side by side, one for so many pages; each takes a
+ * few at a time.
+ */
+#define VIRTAX_COPIERS 16
+#define VIRTAX_COPIES 192
+#define VIRTAX_COPIES_AT_ONCE 128
 
+/*
+ * What was written, in pieces of VIRTAX_COPIES_AT_ONCE: for each node of the host those that
+ * lie in its memory, by their first page, since most pages of a piece are one program's. Who
+ * tells them runs there, and takes those of other nodes only once there are no more.
+ */
 struct virtax_copying {
 	struct virtax_straddle *straddle;
 	const u64 *pages;
 	u64 count;
 	u32 round;
-	atomic64_t next;
 	atomic_t error;
+	u32 nodes;
+	struct {
+		atomic_t next;
+		u32 first;
+		u32 end;
+	} of[VIRTAX_COPIERS];
+	/* The pieces, those of one node after another. */
+	u32 *pieces;
 };
 
 struct virtax_copier {
 	struct work_struct work;
 	struct virtax_copying *copying;
+	u32 node;
 };
 
-static void virtax_straddle_copy_some(struct virtax_copying *copying)
+static int virtax_straddle_copy_piece(struct virtax_copying *copying, u32 piece, struct virtax_teller *teller)
 {
 	struct virtax_straddle *straddle = copying->straddle;
-	u64 at, last;
+	u64 at = (u64)piece * VIRTAX_COPIES_AT_ONCE;
+	u64 last = min(at + VIRTAX_COPIES_AT_ONCE, copying->count);
 
-	while ((at = atomic64_fetch_add(VIRTAX_COPIES_AT_ONCE, &copying->next)) < copying->count) {
-		for (last = min(at + VIRTAX_COPIES_AT_ONCE, copying->count); at < last; at++) {
+	while (at < last) {
+		u64 group = copying->pages[at] >> 6, which = 0;
+		int error;
+
+		/* Those of 64 that follow each other are told under one lock: the log comes in order. */
+		for (; at < last && copying->pages[at] >> 6 == group; at++) {
 			u64 offset = copying->pages[at];
-			int error = 0;
 
 			if (offset >= straddle->pages)
-				error = -EINVAL;
+				return -EINVAL;
 			/* Written by several processors, it is in the log of each. */
-			else if (xchg(&straddle->changed_in[offset], copying->round) != copying->round)
-				error = virtax_straddle_copy_logged(straddle->memory, straddle, offset);
-			if (error) {
-				atomic_set(&copying->error, error);
-				return;
-			}
+			if (xchg(&straddle->looked_in[offset], copying->round) != copying->round)
+				which |= BIT_ULL(offset & 63);
+		}
+		if (!which)
+			continue;
+		error = virtax_straddle_tell_logged(straddle->memory, straddle, group << 6, which, teller);
+		if (error)
+			return error;
+	}
+	return 0;
+}
+
+static void virtax_straddle_copy_some(struct virtax_copying *copying, u32 node)
+{
+	struct virtax_teller teller = { .straddle = copying->straddle };
+	u32 by, piece;
+	int error = 0;
+
+	for (by = 0; by < copying->nodes; by++) {
+		u32 of = (node + by) % copying->nodes;
+
+		while (!error && !atomic_read(&copying->error)) {
+			piece = copying->of[of].first + atomic_fetch_inc(&copying->of[of].next);
+			if (piece >= copying->of[of].end)
+				break;
+			error = virtax_straddle_copy_piece(copying, copying->pieces[piece], &teller);
 		}
 	}
+	if (error)
+		atomic_set(&copying->error, error);
+	virtax_teller_done(&teller);
+}
+
+/* Where the first page of a piece lies, as far as is known without looking for it. */
+static u32 virtax_straddle_piece_node(struct virtax_copying *copying, u32 piece)
+{
+	u64 offset = copying->pages[(u64)piece * VIRTAX_COPIES_AT_ONCE];
+	struct page *kept;
+
+	if (!copying->straddle->kept || offset >= copying->straddle->pages)
+		return 0;
+	kept = READ_ONCE(copying->straddle->kept[offset]);
+	return kept ? page_to_nid(kept) % copying->nodes : 0;
+}
+
+static int virtax_straddle_share_out(struct virtax_copying *copying)
+{
+	u32 pieces = DIV_ROUND_UP(copying->count, VIRTAX_COPIES_AT_ONCE), at, node, next = 0;
+	u8 *where;
+
+	copying->nodes = clamp(nr_node_ids, 1U, (u32)VIRTAX_COPIERS);
+	copying->pieces = kvmalloc_array(pieces, sizeof(u32) + sizeof(u8), GFP_KERNEL);
+	if (!copying->pieces)
+		return -ENOMEM;
+	where = (u8 *)(copying->pieces + pieces);
+	for (at = 0; at < pieces; at++)
+		where[at] = copying->nodes > 1 ? virtax_straddle_piece_node(copying, at) : 0;
+	for (node = 0; node < copying->nodes; node++) {
+		copying->of[node].first = next;
+		for (at = 0; at < pieces; at++)
+			if (where[at] == node)
+				copying->pieces[next++] = at;
+		copying->of[node].end = next;
+	}
+	return 0;
 }
 
 static void virtax_straddle_copier(struct work_struct *work)
 {
-	virtax_straddle_copy_some(container_of(work, struct virtax_copier, work)->copying);
+	struct virtax_copier *copier = container_of(work, struct virtax_copier, work);
+
+	virtax_straddle_copy_some(copier->copying, copier->node);
 }
 
-/* Copies what was written, the machine's processors held still: by several at once, to be done with it soon. */
+/* Tells what was written, the machine's processors held still: by several at once, to be done with it soon. */
 static int virtax_straddle_copy_log(struct virtax_straddle *straddle, const u64 *pages, u64 count)
 {
 	u32 copiers = min3((u32)min(count / VIRTAX_COPIES, U32_MAX), VIRTAX_COPIERS - 1, num_online_cpus() - 1);
@@ -1183,27 +1473,37 @@ static int virtax_straddle_copy_log(struct virtax_straddle *straddle, const u64 
 		.count = count,
 		.round = straddle->round + 1,
 	};
-	struct virtax_copier others[VIRTAX_COPIERS - 1];
+	struct virtax_copier *others;
+	int error;
 	u32 at;
 
+	if (!count)
+		return 0;
+	error = virtax_straddle_share_out(&copying);
+	if (error)
+		return error;
+	/* Without room for them it is told by this one alone. */
+	others = kmalloc_array(VIRTAX_COPIERS, sizeof(*others), GFP_KERNEL);
+	copiers = others ? copiers : 0;
 	for (at = 0; at < copiers; at++) {
 		others[at].copying = &copying;
-		INIT_WORK_ONSTACK(&others[at].work, virtax_straddle_copier);
-		queue_work(virtax_side_by_side, &others[at].work);
+		others[at].node = at % copying.nodes;
+		INIT_WORK(&others[at].work, virtax_straddle_copier);
+		queue_work_node(others[at].node, virtax_side_by_side, &others[at].work);
 	}
-	virtax_straddle_copy_some(&copying);
+	virtax_straddle_copy_some(&copying, numa_node_id() % copying.nodes);
 	/* One that has not begun by now has nothing left to do, and is not waited for. */
-	for (at = 0; at < copiers; at++) {
+	for (at = 0; at < copiers; at++)
 		cancel_work_sync(&others[at].work);
-		destroy_work_on_stack(&others[at].work);
-	}
+	kfree(others);
+	kvfree(copying.pieces);
 	return atomic_read(&copying.error);
 }
 
 /* The pages home waits for that stay open to writes are closed: they are to go. */
 static int virtax_straddle_close_all_owed(struct virtax_straddle *straddle)
 {
-	struct virtax_apart *owed;
+	struct virtax_owed *owed;
 	LIST_HEAD(asked);
 	int error = 0;
 
@@ -1303,16 +1603,122 @@ int virtax_straddle_settle(void *memory, void *of, struct virtax_settle *settle)
 
 /* Settling, at home. */
 
-static void virtax_apart_free(struct list_head *list)
+static void virtax_chunks_free(struct list_head *list)
 {
-	struct virtax_apart *apart, *next;
+	struct virtax_chunk *chunk, *next;
 
-	list_for_each_entry_safe(apart, next, list, list) {
-		if (apart->page)
-			put_page(apart->page);
-		kfree(apart);
-	}
+	list_for_each_entry_safe(chunk, next, list, list)
+		virtax_room_put(chunk);
 	INIT_LIST_HEAD(list);
+}
+
+/*
+ * Whether home can have this page of a settlement: it is away's to write, and home's own copy, as
+ * it settled last, comes out with the sum it was told with. Of one page in 64 that is
+ * reckoned from all its bytes, others each time.
+ */
+static int virtax_told_check(struct virtax_link *link, const struct virtax_told_page *told)
+{
+	struct virtax_straddle *straddle = link->straddle;
+	u32 at = link - straddle->links - straddle->tells;
+	struct page *before;
+	u64 *words, sum;
+	int error;
+
+	if (told->offset >= straddle->pages || (told->offset >> 6) % straddle->telling != at)
+		return -EINVAL;
+	if (told->how == VIRTAX_TOLD_ZEROS)
+		return virtax_straddle_is_aways(straddle->memory, straddle, told->offset) ? 0 : -EINVAL;
+	if (told->how != VIRTAX_TOLD_CHANGES) {
+		if (!virtax_straddle_is_aways(straddle->memory, straddle, told->offset))
+			return -EINVAL;
+		sum = told->how == VIRTAX_TOLD_BYTES ? virtax_page_sum(told->words) :
+						       virtax_told_sum(told, NULL, straddle->zeros);
+		return sum == told->sum ? 0 : -EIO;
+	}
+	error = virtax_straddle_settled_before(straddle->memory, straddle, told->offset, &before);
+	if (error)
+		return error;
+	words = kmap_local_page(before);
+	sum = straddle->sums[told->offset];
+	if (!sum || !((told->offset ^ straddle->round) & 63))
+		sum = virtax_page_sum(words);
+	sum = virtax_told_sum(told, words, sum);
+	kunmap_local(words);
+	put_page(before);
+	return sum == told->sum ? 0 : -EIO;
+}
+
+static int virtax_told_take(struct virtax_link *link, const struct virtax_told_page *told)
+{
+	struct virtax_straddle *straddle = link->straddle;
+
+	straddle->sums[told->offset] = told->sum;
+	switch (told->how) {
+	case VIRTAX_TOLD_CHANGES:
+		return virtax_straddle_take_changes(straddle->memory, straddle, told->offset, told);
+	case VIRTAX_TOLD_WORDS:
+		return virtax_straddle_take_words(straddle->memory, straddle, told->offset, told);
+	case VIRTAX_TOLD_BYTES:
+		return virtax_straddle_take_bytes(straddle->memory, straddle, told->offset, told->words);
+	default:
+		return virtax_straddle_take_settled(straddle->memory, straddle, told->offset, NULL);
+	}
+}
+
+static void virtax_chunk_done(struct virtax_link *link)
+{
+	if (atomic_dec_and_test(&link->working))
+		wake_up_all(&link->rested);
+}
+
+static void virtax_chunk_check(struct work_struct *work)
+{
+	struct virtax_chunk *chunk = container_of(work, struct virtax_chunk, work);
+	struct virtax_link *link = chunk->link;
+	struct virtax_told_page told;
+	u32 at = 0, size;
+	int error = 0;
+
+	while (at < chunk->size && !error) {
+		size = virtax_record_read(chunk->bytes + at, chunk->size - at, &told);
+		error = size ? virtax_told_check(link, &told) : -EINVAL;
+		at += size;
+	}
+	if (error)
+		WRITE_ONCE(link->wrong, error);
+	virtax_chunk_done(link);
+}
+
+static void virtax_chunk_take(struct work_struct *work)
+{
+	struct virtax_chunk *chunk = container_of(work, struct virtax_chunk, work);
+	struct virtax_link *link = chunk->link;
+	struct virtax_told_page told;
+	u32 at = 0;
+
+	while (at < chunk->size) {
+		at += virtax_record_read(chunk->bytes + at, chunk->size - at, &told);
+		/* Half of it is worse than waiting for memory: that is all there is to fail now. */
+		while (virtax_told_take(link, &told))
+			msleep(1);
+		virtax_count(link->straddle, VIRTAX_COUNT_SETTLED_PAGES, 1);
+	}
+	virtax_chunk_done(link);
+}
+
+static void virtax_chunk_work(struct virtax_link *link, struct virtax_chunk *chunk, work_func_t does)
+{
+	atomic_inc(&link->working);
+	INIT_WORK(&chunk->work, does);
+	queue_work(virtax_taking, &chunk->work);
+}
+
+static void virtax_early_free(struct virtax_early *early)
+{
+	if (early->page)
+		put_page(early->page);
+	kfree(early);
 }
 
 /* Looks for what other links do for a moment before it is slept for: they are at it. */
@@ -1325,7 +1731,7 @@ static void virtax_apart_free(struct list_head *list)
 	} while (0)
 
 /*
- * A link has said all of settlement `round`: returns once every one with pages has, which makes it
+ * A link has said all of settlement `round`: returns once every one that tells it has, which makes it
  * whole, or false when the other host is gone before. All of them are told the same: one
  * that gives up takes its word back, and none after it finds them all.
  */
@@ -1335,8 +1741,8 @@ static bool virtax_link_agrees(struct virtax_link *link, u64 round)
 	bool whole;
 
 	spin_lock(&straddle->late_lock);
-	if (++straddle->words == straddle->paged) {
-		atomic_set(&straddle->takers, straddle->paged);
+	if (++straddle->words == straddle->telling) {
+		atomic_set(&straddle->takers, straddle->telling);
 		WRITE_ONCE(straddle->whole, round);
 	}
 	spin_unlock(&straddle->late_lock);
@@ -1351,6 +1757,61 @@ static bool virtax_link_agrees(struct virtax_link *link, u64 round)
 	return whole;
 }
 
+static int virtax_link_answer(struct virtax_straddle *straddle, const struct virtax_said *said, struct page *page)
+{
+	u64 offset = le64_to_cpu(said->page);
+	u64 also = said->kind == VIRTAX_LEFT || said->kind == VIRTAX_BACK ? 0 : le64_to_cpu(said->also);
+	int error = virtax_straddle_arrived(straddle->memory, straddle, offset, said->kind, said->right,
+					    said->content == VIRTAX_ZEROS ? VIRTAX_BYTES : said->content, also, page);
+
+	/* The answer goes by the page's own link. */
+	virtax_straddle_pump(straddle, offset);
+	return error;
+}
+
+/* Keeps an answer about a page of a settlement that is not home's own yet: false when it is, or there was none. */
+static bool virtax_straddle_is_early(struct virtax_straddle *straddle, const struct virtax_said *said, struct page *page)
+{
+	struct virtax_early *early;
+	bool kept;
+
+	if (!straddle->home || !straddle->settles || (said->kind != VIRTAX_LEFT && said->kind != VIRTAX_BACK) ||
+	    le64_to_cpu(said->also) <= smp_load_acquire(&straddle->round))
+		return false;
+	early = kmalloc(sizeof(*early), GFP_KERNEL | __GFP_NOFAIL);
+	*early = (struct virtax_early){ .said = *said, .page = page };
+	spin_lock(&straddle->late_lock);
+	kept = le64_to_cpu(said->also) > straddle->round;
+	if (kept)
+		list_add_tail(&early->list, &straddle->early);
+	spin_unlock(&straddle->late_lock);
+	if (kept && page)
+		get_page(page);
+	if (!kept)
+		kfree(early);
+	return kept;
+}
+
+/* A settlement is home's own: so are the answers that waited for it. */
+static int virtax_straddle_early(struct virtax_straddle *straddle)
+{
+	struct virtax_early *early, *next;
+	LIST_HEAD(now);
+	int error = 0;
+
+	spin_lock(&straddle->late_lock);
+	list_for_each_entry_safe(early, next, &straddle->early, list)
+		if (le64_to_cpu(early->said.also) <= straddle->round)
+			list_move_tail(&early->list, &now);
+	spin_unlock(&straddle->late_lock);
+	list_for_each_entry_safe(early, next, &now, list) {
+		if (!error)
+			error = virtax_link_answer(straddle, &early->said, early->page);
+		virtax_early_free(early);
+	}
+	return error;
+}
+
 /*
  * A link has said all of a settlement. Home takes it once every link has, each putting in
  * place what came by it: all of it, or nothing when a page is not away's to settle, and
@@ -1361,14 +1822,15 @@ static int virtax_link_whole(struct virtax_link *link, const struct virtax_said 
 {
 	struct virtax_straddle *straddle = link->straddle;
 	u64 round = le64_to_cpu(said->page);
-	struct virtax_apart *apart;
-	u64 pages = 0;
+	struct virtax_chunk *chunk;
+	int error = 0;
 
 	if (!straddle->home || !straddle->settles || round != straddle->round + 1)
 		return -EINVAL;
-	list_for_each_entry(apart, &link->apart, list)
-		if (!virtax_straddle_is_aways(straddle->memory, straddle, apart->offset))
-			return -EINVAL;
+	virtax_look_for(straddle, !atomic_read(&link->working));
+	wait_event(link->rested, !atomic_read(&link->working));
+	if (READ_ONCE(link->wrong))
+		return link->wrong;
 	if (*kept) {
 		(*kept)->round = round;
 		spin_lock(&straddle->late_lock);
@@ -1378,26 +1840,22 @@ static int virtax_link_whole(struct virtax_link *link, const struct virtax_said 
 	}
 	if (!virtax_link_agrees(link, round))
 		return -EPIPE;
-	list_for_each_entry(apart, &link->apart, list) {
-		/* Half of it is worse than waiting for memory: that is all there is to fail now. */
-		while (apart->changes ?
-		       virtax_straddle_take_changes(straddle->memory, straddle, apart->offset, apart->changed) :
-		       virtax_straddle_take_settled(straddle->memory, straddle, apart->offset, apart->page))
-			msleep(1);
-		pages++;
-	}
-	virtax_apart_free(&link->apart);
-	virtax_count(straddle, VIRTAX_COUNT_SETTLED_PAGES, pages);
+	list_for_each_entry(chunk, &link->apart, list)
+		virtax_chunk_work(link, chunk, virtax_chunk_take);
+	virtax_look_for(straddle, !atomic_read(&link->working));
+	wait_event(link->rested, !atomic_read(&link->working));
+	virtax_chunks_free(&link->apart);
 	if (atomic_dec_and_test(&straddle->takers)) {
 		virtax_count(straddle, VIRTAX_COUNT_SETTLED, 1);
 		smp_store_release(&straddle->round, round);
 		wake_up_all(&straddle->whole_wait);
+		error = virtax_straddle_early(straddle);
 	} else {
 		virtax_look_for(straddle, smp_load_acquire(&straddle->round) >= round);
 		/* None of them waits for the other host any more: they all get there. */
 		wait_event(straddle->whole_wait, smp_load_acquire(&straddle->round) >= round);
 	}
-	return 0;
+	return error;
 }
 
 /* The next settlement's state that is whole, and not one before it is. */
@@ -1492,48 +1950,28 @@ static int virtax_link_read_whole(struct virtax_link *link, const struct virtax_
 	return error;
 }
 
-/*
- * A page that settled, by what changed in it since it last did: home's own copy is as it was
- * then, and stays so until the settlement is whole.
- */
-static int virtax_link_read_changes(struct virtax_link *link, const struct virtax_said *said)
+/* Pages of a settlement: kept apart, and looked at meanwhile. */
+static int virtax_link_read_chunk(struct virtax_link *link, const struct virtax_said *said)
 {
 	struct virtax_straddle *straddle = link->straddle;
-	u64 offset = le64_to_cpu(said->page);
 	u32 size = le32_to_cpu(said->size);
-	struct virtax_apart *apart;
-	struct page *before;
-	u32 count = 0, at;
-	u64 *words;
-	u64 sum;
+	struct virtax_chunk *chunk;
 	int error;
 
-	if (said->kind != VIRTAX_SETTLED || !straddle->home || !straddle->settles || size % sizeof(u64) ||
-	    size > VIRTAX_CHANGES_MOST * sizeof(u64))
+	if (!straddle->home || !straddle->settles || !size || size > VIRTAX_CHUNK_BYTES || size % sizeof(u64) ||
+	    link < &straddle->links[straddle->tells] || link >= &straddle->links[straddle->tells + straddle->telling])
 		return -EINVAL;
-	apart = kmalloc(struct_size(apart, changed, VIRTAX_WHICH + size / sizeof(u64)), GFP_KERNEL | __GFP_NOFAIL);
-	*apart = (struct virtax_apart){ .offset = offset, .changes = true };
-	error = virtax_link_read(link, apart->changed, VIRTAX_WHICH * sizeof(u64) + size);
-	for (at = 0; at < VIRTAX_WHICH && !error; at++)
-		count += hweight64(apart->changed[at]);
-	if (!error && count * sizeof(u64) != size)
-		error = -EINVAL;
-	if (!error)
-		error = virtax_straddle_settled_before(straddle->memory, straddle, offset, &before);
+	chunk = virtax_room_get();
+	chunk->link = link;
+	chunk->size = size;
+	error = virtax_link_read(link, chunk->bytes, size);
 	if (error) {
-		kfree(apart);
+		virtax_room_put(chunk);
 		return error;
 	}
-	words = kmap_local_page(before);
-	sum = virtax_sum(words, apart->changed);
-	kunmap_local(words);
-	put_page(before);
-	if (sum != le64_to_cpu(said->also)) {
-		kfree(apart);
-		return -EIO;
-	}
-	list_add_tail(&apart->list, &link->apart);
-	return 0;
+	list_add_tail(&chunk->list, &link->apart);
+	virtax_chunk_work(link, chunk, virtax_chunk_check);
+	return READ_ONCE(link->wrong);
 }
 
 static int virtax_link_one(struct virtax_link *link)
@@ -1562,11 +2000,11 @@ static int virtax_link_one(struct virtax_link *link)
 	}
 	if (said.kind == VIRTAX_WHOLE)
 		return virtax_link_read_whole(link, &said);
+	if (said.kind == VIRTAX_CHUNK)
+		return virtax_link_read_chunk(link, &said);
 	offset = le64_to_cpu(said.page);
-	if (offset >= straddle->pages || said.content > VIRTAX_CHANGES)
+	if (offset >= straddle->pages || said.content > VIRTAX_ZEROS)
 		return -EINVAL;
-	if (said.content == VIRTAX_CHANGES)
-		return virtax_link_read_changes(link, &said);
 	if (said.content == VIRTAX_BYTES || said.content == VIRTAX_MARKS) {
 		void *bytes;
 
@@ -1576,21 +2014,10 @@ static int virtax_link_one(struct virtax_link *link)
 		kunmap_local(bytes);
 		virtax_count(straddle, VIRTAX_COUNT_CAME_PAGES, 1);
 	}
-	if (!error && said.kind == VIRTAX_SETTLED && straddle->home && straddle->settles) {
-		struct virtax_apart *apart = kmalloc(sizeof(*apart), GFP_KERNEL | __GFP_NOFAIL);
-
-		*apart = (struct virtax_apart){ .offset = offset, .page = page };
-		list_add_tail(&apart->list, &link->apart);
-		return 0;
-	}
-	if (!error)
-		error = virtax_straddle_arrived(straddle->memory, straddle, offset, said.kind, said.right,
-						said.content == VIRTAX_ZEROS ? VIRTAX_BYTES : said.content,
-						le64_to_cpu(said.also), page);
+	if (!error && !virtax_straddle_is_early(straddle, &said, page))
+		error = virtax_link_answer(straddle, &said, page);
 	if (page)
 		put_page(page);
-	/* The answer goes by the page's own link. */
-	virtax_straddle_pump(straddle, offset);
 	return error;
 }
 
@@ -1647,7 +2074,9 @@ static void virtax_straddle_quit(struct virtax_straddle *straddle)
 
 static void virtax_straddle_stop(struct virtax_straddle *straddle)
 {
+	struct virtax_early *early, *earlier;
 	struct virtax_state *state, *after;
+	struct virtax_owed *owed, *owes;
 	struct virtax_late *late, *next;
 	u32 at;
 
@@ -1662,13 +2091,19 @@ static void virtax_straddle_stop(struct virtax_straddle *straddle)
 		cancel_work_sync(&link->rest);
 		while ((going = virtax_link_next(link, &more)))
 			virtax_link_sent(link, going);
-		virtax_apart_free(&link->apart);
+		wait_event(link->rested, !atomic_read(&link->working));
+		virtax_chunks_free(&link->apart);
 		sockfd_put(link->socket);
 	}
 	list_splice_init(&straddle->parked, &straddle->late);
 	list_for_each_entry_safe(late, next, &straddle->late, list)
 		kfree(late);
-	virtax_apart_free(&straddle->owed);
+	list_for_each_entry_safe(owed, owes, &straddle->owed, list)
+		kfree(owed);
+	INIT_LIST_HEAD(&straddle->owed);
+	list_for_each_entry_safe(early, earlier, &straddle->early, list)
+		virtax_early_free(early);
+	INIT_LIST_HEAD(&straddle->early);
 	list_for_each_entry_safe(state, after, &straddle->told, list)
 		kvfree(state);
 	INIT_LIST_HEAD(&straddle->told);
@@ -1706,6 +2141,7 @@ static struct virtax_straddle *virtax_straddle_new(void *memory, const struct vi
 	spin_lock_init(&straddle->changed_lock);
 	INIT_LIST_HEAD(&straddle->owed);
 	INIT_LIST_HEAD(&straddle->told);
+	INIT_LIST_HEAD(&straddle->early);
 	init_waitqueue_head(&straddle->want_wait);
 	init_waitqueue_head(&straddle->whole_wait);
 	mutex_init(&straddle->settle_lock);
@@ -1718,11 +2154,18 @@ static struct virtax_straddle *virtax_straddle_new(void *memory, const struct vi
 		straddle->changed[1] = kvcalloc(groups, sizeof(u32), GFP_KERNEL);
 		straddle->changed_in = kvcalloc(straddle->pages, sizeof(u32), GFP_KERNEL);
 		straddle->times = kvzalloc(straddle->pages, GFP_KERNEL);
-		/* Without it, pages are always sent whole. */
-		if (straddle->logged)
+		/* Without it, pages are always told whole. */
+		if (straddle->logged) {
 			straddle->kept = kvcalloc(straddle->pages, sizeof(*straddle->kept), GFP_KERNEL);
-		noted = straddle->noted && straddle->changed[0] && straddle->changed[1] && straddle->changed_in &&
+			straddle->looked_in = kvcalloc(straddle->pages, sizeof(u32), GFP_KERNEL);
+		}
+		noted = (!straddle->logged || straddle->looked_in) && straddle->noted && straddle->changed[0] && straddle->changed[1] && straddle->changed_in &&
 			straddle->times;
+	}
+	if (straddle->settles) {
+		straddle->sums = kvcalloc(straddle->pages, sizeof(*straddle->sums), GFP_KERNEL);
+		noted = noted && straddle->sums;
+		straddle->zeros = virtax_page_sum(page_address(ZERO_PAGE(0)));
 	}
 	if (!straddle->states || !straddle->seen || !straddle->groups || !noted) {
 		virtax_straddle_put(straddle);
@@ -1750,6 +2193,7 @@ static int virtax_link_open(struct virtax_straddle *straddle, int fd)
 	spin_lock_init(&link->lock);
 	INIT_LIST_HEAD(&link->going);
 	INIT_LIST_HEAD(&link->apart);
+	init_waitqueue_head(&link->rested);
 	mutex_init(&link->sending);
 	INIT_WORK(&link->rest, virtax_link_rest);
 	init_completion(&link->flushed);
@@ -1790,7 +2234,12 @@ int virtax_straddle_across(void *memory, const struct virtax_across *across, voi
 		return -ENOMEM;
 	for (at = 0; at < across->count && !error; at++)
 		error = virtax_link_open(straddle, across->sockets[at]);
+	/* The last is for what away asks. Of the others half are for settlements, if there is one for each. */
 	straddle->paged = max(straddle->count, 2U) - 1;
+	straddle->telling = straddle->settles ? straddle->paged / 2 : 0;
+	straddle->paged -= straddle->telling;
+	straddle->tells = straddle->telling ? straddle->paged : 0;
+	straddle->telling = straddle->telling ?: straddle->paged;
 	if (!error)
 		error = virtax_straddle_begin(memory, straddle);
 	if (error) {
@@ -1799,7 +2248,7 @@ int virtax_straddle_across(void *memory, const struct virtax_across *across, voi
 	}
 	error = virtax_straddle_start(straddle);
 	if (error) {
-		virtax_straddle_end(memory);
+		virtax_straddle_end(memory, straddle);
 		virtax_straddle_stop(straddle);
 		return error;
 	}
@@ -1838,7 +2287,7 @@ int virtax_straddle_gather(void *memory, void *of, u64 *missing)
 				return -EINTR;
 		*missing = virtax_straddle_close(memory, straddle);
 	}
-	virtax_straddle_end(memory);
+	virtax_straddle_end(memory, straddle);
 	virtax_straddle_stop(straddle);
 	return 0;
 }
@@ -1846,7 +2295,7 @@ int virtax_straddle_gather(void *memory, void *of, u64 *missing)
 /* The file that had the memory lie on two hosts is closed: its vmm is gone. */
 void virtax_straddle_abandon(void *memory, void *of)
 {
-	virtax_straddle_end(memory);
+	virtax_straddle_end(memory, of);
 	virtax_straddle_stop(of);
 }
 
@@ -1867,7 +2316,12 @@ int virtax_straddles_init(void)
 		return -ENOMEM;
 	virtax_rest = alloc_workqueue("virtax-rest", WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, 0);
 	virtax_side_by_side = alloc_workqueue("virtax-side-by-side", WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, 0);
-	if (!virtax_rest || !virtax_side_by_side) {
+	/* No more at once than leave the machine's own processors most of the host. */
+	virtax_taking = alloc_workqueue("virtax-taking", WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM,
+					clamp(num_online_cpus() / 3, 2U, 12U));
+	if (!virtax_rest || !virtax_side_by_side || !virtax_taking) {
+		if (virtax_taking)
+			destroy_workqueue(virtax_taking);
 		if (virtax_rest)
 			destroy_workqueue(virtax_rest);
 		if (virtax_side_by_side)
@@ -1880,6 +2334,8 @@ int virtax_straddles_init(void)
 
 void virtax_straddles_exit(void)
 {
+	virtax_rooms_free();
+	destroy_workqueue(virtax_taking);
 	destroy_workqueue(virtax_side_by_side);
 	destroy_workqueue(virtax_rest);
 	kmem_cache_destroy(virtax_goings);

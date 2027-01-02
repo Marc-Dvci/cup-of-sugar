@@ -50,6 +50,8 @@ struct Told {
     pings: Quickest,
     pongs: usize,
     last_pong: Instant,
+    /// The machine goes on without the lender: no processor goes there any more.
+    lost: bool,
     /// The lender says nothing more.
     gone: bool,
     /// Nothing of the machine is with the lender, nor ever will be again.
@@ -65,6 +67,22 @@ impl Hears {
     fn tell(&self, change: impl FnOnce(&mut Told)) {
         change(&mut lock(&self.told));
         self.changed.notify_all();
+    }
+
+    /// Processor `id` goes to the lender, unless that was lost by now: one that went after
+    /// the others were taken back would run nowhere.
+    fn goes(&self, id: u8) -> anyhow::Result<()> {
+        let mut told = lock(&self.told);
+        anyhow::ensure!(!told.lost && !told.gone, "the lending server is gone");
+        told.lent[usize::from(id)] = true;
+        drop(told);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// No processor goes to the lender from now on.
+    fn goes_no_more(&self) {
+        self.tell(|told| told.lost = true);
     }
 
     fn wait(&self, what: &str, done: impl Fn(&Told) -> bool) -> anyhow::Result<()> {
@@ -115,12 +133,18 @@ pub struct Parts {
     pub endings: UnboundedSender<Ending>,
     pub size: u64,
     pub room: Room,
+    /// Which of the machine's lenders this is, none else having the number now, and its name.
+    pub lender: u8,
+    pub from: String,
+    /// The stand-ins' program, where the machine has another lender already.
+    pub program: Option<Arc<Program>>,
     /// Told of the processors that were with a lender that was lost, once they run
     /// here.
     pub lost: Lost,
 }
 
 pub struct Home {
+    from: String,
     joint: Arc<Joint>,
     memory: Arc<Memory>,
     hears: Arc<Hears>,
@@ -153,8 +177,15 @@ impl Home {
             endings,
             size,
             room,
+            lender,
+            from,
+            program,
             lost,
         } = parts;
+        anyhow::ensure!(
+            !buses.hypervisor.seen(),
+            "the machine runs a hypervisor of its own, and what its processors hold of that cannot be lent"
+        );
         let (talk, links) = come(address, secret, how.links)?;
         let (said, heard) = ends(talk)?;
         let at = arch::stand_ins(size, room);
@@ -170,9 +201,14 @@ impl Home {
             first: Some(first),
             settles: how.settles,
         })))?;
+        let program = match program {
+            Some(program) => program,
+            None => Arc::new(Program::put(&vm, room.cpus, at)?),
+        };
         let joint = Arc::new(Joint {
             side: Side::Home(guest),
-            program: Program::put(&vm, room.cpus, at)?,
+            lender,
+            program,
             vm,
             reach,
             buses,
@@ -186,6 +222,7 @@ impl Home {
                 pings: Quickest::default(),
                 pongs: 0,
                 last_pong: Instant::now(),
+                lost: false,
                 gone: false,
                 over: false,
             }),
@@ -200,10 +237,11 @@ impl Home {
             cut: AtomicBool::new(false),
         });
         memory
-            .across(&how.across(true), &links)
+            .across(&how.across(true, lender), &links)
             .context("the host module cannot have the memory lie on two servers")?;
         // From here on the memory is gathered however this ends.
         let mut home = Self {
+            from,
             joint: joint.clone(),
             memory: memory.clone(),
             hears: hears.clone(),
@@ -221,6 +259,7 @@ impl Home {
             Some(kept) => {
                 joint.follow_and_keep(kept.clone());
                 Some(Telling {
+                    from: home.from.clone(),
                     joint: joint.clone(),
                     memory,
                     routes,
@@ -279,12 +318,21 @@ impl Home {
             return Ok(());
         }
         let began = Instant::now();
-        self.joint.give(id, |state| {
+        let given = self.joint.give(id, |state| {
+            self.hears.goes(id)?;
             if let Some(kept) = &self.kept {
                 lock(kept).settle(id, state.clone(), false);
             }
-            self.hears.tell(|told| told.lent[usize::from(id)] = true);
-        })?;
+            Ok(())
+        });
+        if given.is_err() && !self.joint.buses.places.is_elsewhere(id.into()) {
+            // It stays here: whoever takes the others back does not wait for it.
+            self.hears.tell(|told| told.lent[usize::from(id)] = false);
+            if let Some(kept) = &self.kept {
+                lock(kept).returned(id);
+            }
+        }
+        given?;
         tracing::info!(
             processor = id,
             took_us = began.elapsed().as_micros(),
@@ -310,6 +358,21 @@ impl Home {
         Ok(())
     }
 
+    /// Which of the machine's lenders this is.
+    pub fn lender(&self) -> u8 {
+        self.joint.lender
+    }
+
+    /// The lender's name.
+    pub fn from(&self) -> &str {
+        &self.from
+    }
+
+    /// The stand-ins' program, for the machine's next lender.
+    pub fn program(&self) -> Arc<Program> {
+        self.joint.program.clone()
+    }
+
     /// The processors that run with the lender.
     pub fn lent(&self) -> Vec<u8> {
         lent(&lock(&self.hears.told))
@@ -332,7 +395,7 @@ impl Home {
     }
 
     pub fn crossings(&self) -> std::io::Result<Crossings> {
-        self.memory.crossings()
+        self.memory.crossings(self.joint.lender.into())
     }
 
     /// Has every processor and every page back: the machine is all here again.
@@ -366,7 +429,7 @@ impl Home {
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
-        self.joint.buses.places.tell(None);
+        self.joint.buses.places.tell(self.joint.lender, None);
         whole?;
         if self.kept.is_none() {
             back?;
@@ -379,7 +442,7 @@ impl Home {
     }
 
     fn gather(&self) -> anyhow::Result<()> {
-        let missing = match self.memory.gather() {
+        let missing = match self.memory.gather(self.joint.lender.into()) {
             // The lender was lost meanwhile, and the memory gathered then.
             Err(error) if self.kept.is_some() && is_gone(&error) => 0,
             gathered => gathered.context("cannot have the memory back")?,
@@ -539,6 +602,7 @@ impl Hearing {
                 let crash = |why: &str| {
                     let _ = self.endings.send(Ending::Crash(Fault::Faulted.said(why)));
                 };
+                self.hears.goes_no_more();
                 if let Err(error) = &done {
                     crash(&format!("{error:#}"));
                 } else if !lent(&lock(&self.hears.told)).is_empty() {
@@ -585,6 +649,7 @@ impl Hearing {
 
 /// Acts on every settlement as it comes, and goes on alone after the last.
 struct Telling {
+    from: String,
     joint: Arc<Joint>,
     memory: Arc<Memory>,
     routes: Arc<Routes>,
@@ -601,7 +666,7 @@ impl Telling {
         let mut errands = Errands::new(self.joint.clone(), Some(self.kept.clone()));
         let mut bytes = Vec::with_capacity(1 << 20);
         loop {
-            let acted = match self.memory.told(&mut bytes) {
+            let acted = match self.memory.told(self.joint.lender.into(), &mut bytes) {
                 Ok(Some(_)) => self.act(&bytes, &mut errands),
                 Ok(None) => break,
                 Err(error) if is_gone(&error) => break,
@@ -685,19 +750,23 @@ impl Telling {
     /// says which they were. The pages it had are home's already.
     fn go_on_alone(&self) -> anyhow::Result<Vec<u8>> {
         let began = Instant::now();
+        // From here on every processor is here, or on its way to the lender and taken back below.
+        self.hears.goes_no_more();
         // Until this, whoever here needs a page the lender had waits.
-        match self.memory.gather() {
+        match self.memory.gather(self.joint.lender.into()) {
             Err(error) if !is_gone(&error) => {
                 return Err(error).context("cannot gather the memory");
             }
             _ => {}
         }
         let places = &self.joint.buses.places;
-        // What is put in a stand-in's place runs once that has: it does in microseconds.
+        let lender = self.joint.lender;
+        // What is put in a stand-in's place runs once that has: it does in microseconds. One that
+        // was on its way just now is there then too, or has stayed here.
         let until = Instant::now() + ANSWERS_WITHIN;
-        while (0..self.joint.reach.count())
-            .filter_map(|id| u8::try_from(id).ok())
-            .any(|id| places.is_elsewhere(id.into()) && !places.is_awake(id))
+        while lent(&lock(&self.hears.told))
+            .into_iter()
+            .any(|id| !(places.is_with(id.into(), lender) && places.is_awake(id)))
         {
             anyhow::ensure!(
                 Instant::now() < until,
@@ -712,7 +781,7 @@ impl Telling {
                 let mut kept = lock(&self.kept);
                 let ids: Vec<u8> = (0u8..)
                     .take(vcpus.len())
-                    .filter(|id| places.is_elsewhere(usize::from(*id)))
+                    .filter(|id| places.is_with(usize::from(*id), lender))
                     .collect();
                 for id in &ids {
                     let (state, inside) = kept
@@ -733,6 +802,7 @@ impl Telling {
         tracing::warn!(
             processors = ?regained,
             took_us = began.elapsed().as_micros(),
+            from = self.from,
             "the lending server is lost: the machine goes on without it"
         );
         Ok(regained)
@@ -798,6 +868,53 @@ impl Errands {
         for (_, (asking, thread)) in self.threads.drain() {
             drop(asking);
             let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hears() -> Hears {
+        Hears {
+            told: Mutex::new(Told {
+                ready: 1,
+                lent: vec![false; 4],
+                pings: Quickest::default(),
+                pongs: 0,
+                last_pong: Instant::now(),
+                lost: false,
+                gone: false,
+                over: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    #[test]
+    fn a_processor_goes_to_no_lender_that_is_lost_and_what_went_before_is_known() {
+        let hears = hears();
+        hears.goes(2).unwrap();
+        hears.goes_no_more();
+        assert!(hears.goes(3).is_err());
+        assert_eq!(lent(&lock(&hears.told)), [2], "it is to be taken back");
+    }
+
+    #[test]
+    fn of_a_processor_and_the_loss_of_its_lender_one_comes_first() {
+        for _ in 0..2_000 {
+            let hears = Arc::new(hears());
+            let losing = std::thread::spawn({
+                let hears = hears.clone();
+                move || {
+                    hears.goes_no_more();
+                    lent(&lock(&hears.told))
+                }
+            });
+            let went = hears.goes(3).is_ok();
+            let taken_back = losing.join().unwrap();
+            assert_eq!(went, taken_back == [3], "it went, and is run nowhere");
         }
     }
 }

@@ -6,7 +6,9 @@
 //! program that goes through much memory more than its work does. KVM keeps a log for
 //! each processor instead, which the processor itself writes where it can (Intel's
 //! page-modification logging): nothing stops for it. The logs are taken while the
-//! processors are held still, and begin anew then.
+//! processors are held still, and begin anew then: each by the processor's own thread, so
+//! that many take no longer than one, and in the order of the pages. KVM begins an entry
+//! anew for 64 pages that follow each other at once, and looks up each that stands alone.
 
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -31,6 +33,8 @@ const TAKEN: u32 = 2;
 /// KVM_RESET_DIRTY_RINGS: _IO(KVMIO, 0xc7).
 const RESET: libc::c_ulong = 0xaec7;
 const PAGE: u64 = 4096;
+/// Where an entry that was taken has its slot: above any page's number in one.
+const SLOT_AT: u32 = 40;
 
 /// Has KVM log what the machine's processors write, of which there are none yet: true
 /// if it can. The memory's slots say themselves that they are logged.
@@ -52,6 +56,8 @@ struct Log {
     entries: *mut kvm_dirty_gfn,
     /// Which entry comes next, counted on without end.
     next: Mutex<u32>,
+    /// What was taken of it and is not told yet.
+    taken: Mutex<Vec<u64>>,
 }
 
 // SAFETY: the mapping is KVM's log of one processor, read under `next`'s lock.
@@ -81,6 +87,7 @@ impl Log {
         Ok(Self {
             entries: entries.cast(),
             next: Mutex::new(0),
+            taken: Mutex::default(),
         })
     }
 
@@ -90,30 +97,41 @@ impl Log {
         unsafe { AtomicU32::from_ptr(&raw mut (*self.entries.add((at % MOST) as usize)).flags) }
     }
 
-    /// Takes all there is, of a processor that does not run, and says how much that was.
-    /// KVM fills the log in order: an entry it left out was another's that is lost.
-    fn take(&self, mut each: impl FnMut(u32, u64)) -> anyhow::Result<u32> {
+    /// Takes all there is, of a processor that does not run: adds each entry to `taken`, its
+    /// slot above its page, and leaves them to KVM in that order. KVM fills the log in
+    /// order: an entry it left out was another's that is lost.
+    fn take(&self) -> anyhow::Result<()> {
         let mut next = lock(&self.next);
-        let first = *next;
-        loop {
-            if self.flags(*next).load(Ordering::Acquire) & LOGGED == 0 {
-                let after = self.flags(next.wrapping_add(1)).load(Ordering::Acquire);
-                anyhow::ensure!(
-                    after & LOGGED == 0,
-                    "KVM's log of what a processor writes has a hole"
-                );
-                return Ok(next.wrapping_sub(first));
-            }
+        let mut taken = lock(&self.taken);
+        let (first, had) = (*next, taken.len());
+        let mut at = first;
+        while self.flags(at).load(Ordering::Acquire) & LOGGED != 0 {
             // SAFETY: the entry is within the mapping, KVM filled it before it set its flags,
             // and leaves it alone from then until it is said to be taken.
             let (slot, offset) = unsafe {
-                let entry = self.entries.add((*next % MOST) as usize);
+                let entry = self.entries.add((at % MOST) as usize);
                 ((*entry).slot, (*entry).offset)
             };
-            each(slot, offset);
-            self.flags(*next).store(TAKEN, Ordering::Release);
-            *next = next.wrapping_add(1);
+            taken.push(u64::from(slot) << SLOT_AT | offset);
+            at = at.wrapping_add(1);
         }
+        let after = self.flags(at.wrapping_add(1)).load(Ordering::Acquire);
+        anyhow::ensure!(
+            after & LOGGED == 0,
+            "KVM's log of what a processor writes has a hole"
+        );
+        taken[had..].sort_unstable();
+        for (at, page) in (0..).map(|by| first.wrapping_add(by)).zip(&taken[had..]) {
+            // SAFETY: as above: until its flags say that it is taken, the entry is this side's.
+            unsafe {
+                let entry = self.entries.add((at % MOST) as usize);
+                (*entry).slot = u32::try_from(page >> SLOT_AT).unwrap_or(u32::MAX);
+                (*entry).offset = page & ((1 << SLOT_AT) - 1);
+            }
+            self.flags(at).store(TAKEN, Ordering::Release);
+        }
+        *next = at;
+        Ok(())
     }
 }
 
@@ -144,16 +162,25 @@ impl Written {
         })
     }
 
+    /// Takes the log of processor `id`, which does not run.
+    pub fn take_of(&self, id: usize) -> anyhow::Result<()> {
+        self.logs.get(id).map_or(Ok(()), Log::take)
+    }
+
     /// Adds to `pages` the number of each page written since this was last asked, none
-    /// of the machine's processors running: one that several wrote is there for each.
+    /// of the machine's processors running: one that several wrote is there for each,
+    /// and those of one processor are in order.
     pub fn take(&self, pages: &mut Vec<u64>) -> anyhow::Result<()> {
         let mut taken: u64 = 0;
         for log in &self.logs {
-            taken += u64::from(log.take(|slot, offset| {
-                if let Some(first) = self.firsts.get(slot as usize & 0xffff) {
-                    pages.push(first + offset);
-                }
-            })?);
+            // What its own thread did not take.
+            log.take()?;
+            let mut had = lock(&log.taken);
+            taken += had.len() as u64;
+            pages.extend(had.drain(..).filter_map(|entry| {
+                let first = self.firsts.get((entry >> SLOT_AT) as usize & 0xffff)?;
+                Some(first + (entry & ((1 << SLOT_AT) - 1)))
+            }));
         }
         // A page whose entry KVM has not begun anew is not logged when it is written next.
         // It says how many it has, and a signal has it stop before the last.
@@ -194,6 +221,7 @@ mod tests {
         Log {
             entries: entries.cast(),
             next: Mutex::new(first),
+            taken: Mutex::default(),
         }
     }
 
@@ -208,17 +236,18 @@ mod tests {
     }
 
     fn taken(log: &Log) -> anyhow::Result<Vec<u64>> {
-        let mut pages = Vec::new();
-        let count = log.take(|slot, offset| {
-            assert_eq!(slot, 1);
-            pages.push(offset);
-        })?;
-        assert_eq!(count as usize, pages.len());
-        Ok(pages)
+        log.take()?;
+        Ok(lock(&log.taken)
+            .drain(..)
+            .map(|entry| {
+                assert_eq!(entry >> SLOT_AT, 1);
+                entry & ((1 << SLOT_AT) - 1)
+            })
+            .collect())
     }
 
     #[test]
-    fn a_log_is_taken_in_order_past_its_end_and_each_entry_once() {
+    fn a_log_is_taken_past_its_end_and_each_entry_once() {
         let first = u32::MAX - 2;
         let log = log(first);
         for more in 0..5 {
@@ -228,6 +257,27 @@ mod tests {
         assert!(taken(&log).unwrap().is_empty());
         write(&log, first.wrapping_add(5), 9);
         assert_eq!(taken(&log).unwrap(), [9]);
+    }
+
+    /// KVM begins them anew in the order they are left in: 64 that follow each other at once.
+    #[test]
+    fn what_is_taken_is_left_to_kvm_in_the_order_of_the_pages() {
+        let first = u32::MAX - 1;
+        let log = log(first);
+        for (more, offset) in [(0, 70), (1, 3), (2, 1 << 30), (3, 3), (4, 0)] {
+            write(&log, first.wrapping_add(more), offset);
+        }
+        assert_eq!(taken(&log).unwrap(), [0, 3, 3, 70, 1 << 30]);
+        for (more, offset) in [(0, 0), (1, 3), (2, 3), (3, 70), (4, 1 << 30)] {
+            let at = first.wrapping_add(more);
+            // SAFETY: the entry is within the mapping, which only this test has.
+            let (slot, left) = unsafe {
+                let entry = log.entries.add((at % MOST) as usize);
+                ((*entry).slot, (*entry).offset)
+            };
+            assert_eq!((slot, left), (1, offset));
+            assert_eq!(log.flags(at).load(Ordering::Acquire), TAKEN);
+        }
     }
 
     /// As KVM leaves it when it notes a page in the middle of noting another.

@@ -37,7 +37,9 @@ pub const Seen = extern struct {
         /// Whoever reads it here goes on to write it: it is asked for to be written
         /// at once, which saves the way there and back for the second.
         rewritten: bool = false,
-        unused: u4 = 0,
+        /// Its bytes here may not be as home's: each host's walkers marked their own.
+        differs: bool = false,
+        unused: u3 = 0,
     };
 };
 

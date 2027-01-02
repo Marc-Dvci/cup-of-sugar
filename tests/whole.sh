@@ -10,7 +10,7 @@ get() { $vx --json machine get $m | python3 -c "import json,sys; d=json.load(sys
 online() { in_m cat /sys/devices/system/cpu/online; }
 has() { for i in $(seq 150); do [ "$(in_m nproc 2>/dev/null)" = "$1" ] && return; sleep 0.1; done; echo "   NOT $1 PROCESSORS: $(in_m nproc 2>&1), waiting for: $(get "d.get('waiting')")"; bad=$((bad+1)); }
 step() { say=$1; shift; s=$(date +%s%N); out=$("$@" 2>&1); r=$?; printf '%-46s %6d ms' "$say" $(( ($(date +%s%N)-s)/1000000 )); [ $r = 0 ] || { echo "   FAILED: $out" | cut -c1-400; bad=$((bad+1)); }; echo; }
-well() { a=$(in_m cat /tmp/check.log 2>&1 | tail -1); echo "   on $(get "d['on']"), borrows $(get "d.get('borrows',{}).get('cpus')") from $(get "d.get('borrows',{}).get('from')"), processors $(online): $a"; case "$a" in *" 0 wrong"*) ;; *) bad=$((bad+1));; esac; }
+well() { a=$(in_m cat /tmp/check.log 2>&1 | tail -1); echo "   on $(get "d['on']"), borrows $(get "' and '.join(str(l['cpus']) + ' from ' + l['from'] for l in d.get('borrows',{}).get('loans',[])) or 'nothing'"), processors $(online): $a"; case "$a" in *" 0 wrong"*) ;; *) bad=$((bad+1));; esac; }
 own=$(in_m nproc); on=$(get "d['on']"); lender=$([ "$on" = worker-1 ] && echo worker-2 || echo worker-1)
 $vx machine give-back $m >/dev/null; $vx machine fs write $m /root/check --mode 755 < check 2>/dev/null || { $vx machine fs write $m /root/check --mode 755 < check > /dev/null 2>&1; }
 in_m sh -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = check ] && kill -9 ${p#/proc/}; done; sleep 0.2; (setsid /root/check 100 6 > /tmp/check.out 2>&1 &)'; sleep 1; own=$(in_m nproc)

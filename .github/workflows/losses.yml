@@ -3,7 +3,8 @@ on:
   public:
   workflow_dispatch:
     inputs:
-      losses: { description: "how many lenders each of the ten machines loses", default: "100" }
+      losses: { description: "how many lenders each of ten machines with one loses; ten more, with two at once, lose a fifth as many", default: "100" }
+      release: { description: "whose guest kernel the machines run", default: "v2.0.0" }
 permissions:
   contents: read
 jobs:
@@ -17,31 +18,32 @@ jobs:
         with: { path: here }
       - name: Virtax with the patches, and what it builds with
         run: |
-          git clone -q https://github.com/boxd-sh/virtax && cd virtax && git checkout -q f7d0ce586aff58cce5ab99763cbe4f42e5c55f2f
+          git clone -q https://github.com/boxd-sh/virtax && cd virtax && git checkout -q ffa62d95155b3dc170f036f0379750c07e4de904
           git config user.name checks && git config user.email checks@localhost && git am -q --whitespace=nowarn ../here/patches/*.patch
           ./setup --release --without-go-modules
       - name: Built
         run: |
           cd virtax; export PATH="$HOME/.cargo/bin:$PATH"; cp ../here/tests/one-server/drive.rs worker/vmm/examples/drive.rs
           cargo build --release --package virtax-vmm --bin virtax-vmm --example drive
-          mkdir ../parts && release/build-host-dkms 0.1.23-straddle ../parts ../sources | tail -1
+          mkdir ../parts && release/build-host-dkms 0.1.30-straddle ../parts ../sources | tail -1
           dpkg-deb -x ../parts/*_all.deb ../deb && rm ../parts/*; cp -r ../deb/usr/src/virtax-host-* ../parts/module
           cp target/release/virtax-vmm target/release/examples/drive ../parts/ && strip ../parts/virtax-vmm ../parts/drive
-          curl -fsSL https://github.com/Marc-Dvci/cup-of-sugar/releases/latest/download/cup-of-sugar-release.tar | tar x --wildcards '*/virtax-guest-x86_64.tar.gz'
+          curl -fsSL https://github.com/Marc-Dvci/cup-of-sugar/releases/download/${{ inputs.release || 'v2.0.0' }}/cup-of-sugar-release.tar | tar x --wildcards '*/virtax-guest-x86_64.tar.gz'
           tar xzf release/releases/*/virtax-guest-x86_64.tar.gz -C ../parts ./bzImage-straddle
           cd ../parts && ls -la && tar czf ../one-server.tar.gz .
       - uses: actions/upload-artifact@v5
         with: { name: one-server, path: one-server.tar.gz }
   losses:
-    name: a machine that loses its lender again and again (${{ matrix.machine }})
+    name: a machine that loses its lenders again and again (${{ matrix.machine }}, with ${{ matrix.lenders }} at once)
     if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
     needs: parts
     strategy:
       fail-fast: false
       matrix:
         machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        lenders: [1, 2]
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v6
@@ -49,7 +51,7 @@ jobs:
       - name: What it needs
         run: mkdir parts && tar xzf one-server.tar.gz -C parts; sudo apt-get install -y -qq busybox-static e2fsprogs > /dev/null; uname -r; nproc; grep -m1 "model name" /proc/cpuinfo
       - name: Without the guard the machine ends with its lender
-        if: matrix.machine == 1
+        if: matrix.machine == 1 && matrix.lenders == 1
         run: sudo UNGUARDED=1 PARTS=$PWD/parts tests/one-server.sh 1 2>&1 | tee said.txt; grep -q '^loss 1:' said.txt
       - name: With it, it goes on
-        run: sudo PARTS=$PWD/parts EVERY=20 tests/one-server.sh ${{ inputs.losses || 100 }} 2>&1 | tee said.txt; grep -v "^[0-9]* lenders lost" said.txt | tail -8 | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"; exit ${PIPESTATUS[0]}
+        run: losses=${{ inputs.losses || 100 }}; [ ${{ matrix.lenders }} = 1 ] || losses=$((losses / 5)); sudo PARTS=$PWD/parts LENDERS=${{ matrix.lenders }} EVERY=20 tests/one-server.sh $losses 2>&1 | tee said.txt; grep -v "^[0-9]* lenders lost" said.txt | tail -8 | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"; exit ${PIPESTATUS[0]}

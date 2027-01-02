@@ -5,12 +5,12 @@
 #   KERNEL    the guest kernel, bzImage-straddle   OUT       where releases/VERSION goes, to be served over HTTP
 # PROFILE=quick builds in minutes with less optimisation, for tests; without it the programs are built as virtax's release builds them.
 set -euo pipefail
-mkdir -p "$2"; source=$(realpath "$1") official=$(realpath "$2") kernel=$(realpath "$3") out=$4 version=${5:-0.1.23-straddle}
-into=$out/releases/$version; rm -rf "$out"/releases/0.1.23-straddle*; mkdir -p "$into"; into=$(realpath "$into")
+mkdir -p "$2"; source=$(realpath "$1") official=$(realpath "$2") kernel=$(realpath "$3") out=$4 version=${5:-0.1.30-straddle}
+into=$out/releases/$version; rm -rf "$out"/releases/0.1.30-straddle*; mkdir -p "$into"; into=$(realpath "$into")
 scratch=$(mktemp -d); trap 'rm -rf "$scratch"' EXIT
 say() { echo "straddle: $*"; }
 for file in SHA256SUMS manifest.json virtax-server-linux-x86_64.tar.gz vx-linux-x86_64.tar.gz virtax-guest-x86_64.tar.gz virtax-install-linux-x86_64; do
-    [ -s "$official/$file" ] || curl -fsSL --retry 3 -o "$official/$file" "https://storage.googleapis.com/virtax-releases/releases/0.1.23/$file"
+    [ -s "$official/$file" ] || curl -fsSL --retry 3 -o "$official/$file" "https://storage.googleapis.com/virtax-releases/releases/0.1.30/$file"
 done
 (cd "$official" && sha256sum --check --quiet --ignore-missing SHA256SUMS)
 

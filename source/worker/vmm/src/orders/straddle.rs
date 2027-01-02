@@ -113,7 +113,7 @@ pub(super) fn borrow(
         settles: !request.unsettled,
         ..How::default()
     };
-    vm.borrow_processors(address, &secret, request.processors, &how)
+    vm.borrow_processors(&request.from, address, &secret, request.processors, &how)
         .map_err(|error| {
             tracing::warn!(error = format!("{error:#}"), "no processors are borrowed");
             cannot(&error)
@@ -122,11 +122,15 @@ pub(super) fn borrow(
 }
 
 #[cfg(target_arch = "x86_64")]
-pub(super) fn give_back(shared: &Shared) -> Result<Response<proto::Busy>, Status> {
+pub(super) fn give_back(
+    shared: &Shared,
+    request: &proto::GiveBackRequest,
+) -> Result<Response<proto::Busy>, Status> {
     let mut holding = lock(&shared.holding);
     let held = running(&mut holding)?;
     let vm = held.vm.as_ref().ok_or_else(unoccupied)?;
-    vm.give_back_processors().map_err(|error| cannot(&error))?;
+    vm.give_back_processors(request.from.as_deref())
+        .map_err(|error| cannot(&error))?;
     Ok(Response::new(busy(held)))
 }
 
@@ -140,18 +144,19 @@ pub(super) fn crossings(shared: &Shared) -> Result<Response<proto::Straddling>, 
 
 #[cfg(target_arch = "x86_64")]
 fn straddling(vm: &crate::vm::Vm) -> proto::Straddling {
-    let Some((borrowed, crossed)) = vm.straddling() else {
-        return proto::Straddling::default();
-    };
-    proto::Straddling {
-        borrowed: borrowed.into_iter().map(u32::from).collect(),
-        pages_in: crossed.came_pages,
-        pages_out: crossed.sent_pages,
-        waits: crossed.waits,
-        waited_us: u64::try_from(crossed.waited.as_micros()).unwrap_or(u64::MAX),
-        settled: crossed.settled,
-        settled_pages: crossed.settled_pages,
+    let mut all = proto::Straddling::default();
+    for (from, processors, crossed) in vm.straddling() {
+        let processors: Vec<u32> = processors.into_iter().map(u32::from).collect();
+        all.borrowed.extend(&processors);
+        all.loans.push(proto::straddling::Loan { from, processors });
+        all.pages_in += crossed.came_pages;
+        all.pages_out += crossed.sent_pages;
+        all.waits += crossed.waits;
+        all.waited_us += u64::try_from(crossed.waited.as_micros()).unwrap_or(u64::MAX);
+        all.settled += crossed.settled;
+        all.settled_pages += crossed.settled_pages;
     }
+    all
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -176,7 +181,10 @@ mod nowhere {
         Err(not_here())
     }
 
-    pub(in crate::orders) fn give_back(shared: &Shared) -> Result<Response<proto::Busy>, Status> {
+    pub(in crate::orders) fn give_back(
+        shared: &Shared,
+        _: &proto::GiveBackRequest,
+    ) -> Result<Response<proto::Busy>, Status> {
         let mut holding = lock(&shared.holding);
         Ok(Response::new(busy(running(&mut holding)?)))
     }

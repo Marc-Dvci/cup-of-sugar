@@ -98,19 +98,26 @@ pub enum Side {
 
 pub struct Joint {
     pub side: Side,
+    /// Which of the machine's lenders this is about; 0 on a lender, which knows of itself alone.
+    pub lender: u8,
     pub vm: Arc<VmFd>,
     pub reach: Reach,
     pub buses: Arc<Buses>,
     pub said: Said,
-    pub program: Program,
+    /// One for all of a machine's lenders.
+    pub program: Arc<Program>,
     pub host: arch::Host,
 }
 
 impl Joint {
-    /// Hands processor `id`, which runs here, to the other server, `given` told of it
-    /// just before. What is sent to it from now on is caught by its stand-in and
-    /// follows it.
-    pub fn give(&self, id: u8, given: impl FnOnce(&saved::Processor)) -> anyhow::Result<()> {
+    /// Hands processor `id`, which runs here, to the other server, unless `given`, told of
+    /// it just before, says that it stays. What is sent to it from now on is caught by its
+    /// stand-in and follows it.
+    pub fn give(
+        &self,
+        id: u8,
+        given: impl FnOnce(&saved::Processor) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         self.reach
             .take(
                 usize::from(id),
@@ -132,11 +139,11 @@ impl Joint {
                         Side::Lender(untold) => untold.tell(id, &mut state),
                     }
                     let state = Box::new(state);
-                    given(&state);
+                    given(&state)?;
                     // Said before the stand-in begins, so that the other server
                     // has the processor before anything that is sent to it.
                     self.said.say(&Message::Processor { id, state })?;
-                    self.buses.places.set_elsewhere(id, true);
+                    self.buses.places.goes_to(id, self.lender);
                     stand_in::begin(vcpu, id, self.program.at)?;
                     self.interrupt(id, stand_in::WAKE)
                 },
@@ -184,22 +191,28 @@ impl Joint {
     /// Tells the other server of each interrupt a stand-in here catches.
     pub fn follow(&self) {
         let said = self.said.clone();
-        self.buses.places.tell(Some(Arc::new(move |id, vector| {
-            // One that cannot be said is lost with the other server.
-            let _ = said.say(&Message::Interrupt { id, vector });
-        })));
+        self.buses.places.tell(
+            self.lender,
+            Some(Arc::new(move |id, vector| {
+                // One that cannot be said is lost with the other server.
+                let _ = said.say(&Message::Interrupt { id, vector });
+            })),
+        );
     }
 
     /// As [`Joint::follow`], and keeps each interrupt until the other server is known
     /// to have heard it.
     pub fn follow_and_keep(&self, kept: Arc<Mutex<Kept>>) {
         let said = self.said.clone();
-        self.buses.places.tell(Some(Arc::new(move |id, vector| {
-            // Kept in the order they are said.
-            let mut kept = lock(&kept);
-            kept.send(id, vector);
-            let _ = said.say(&Message::Interrupt { id, vector });
-        })));
+        self.buses.places.tell(
+            self.lender,
+            Some(Arc::new(move |id, vector| {
+                // Kept in the order they are said.
+                let mut kept = lock(&kept);
+                kept.send(id, vector);
+                let _ = said.say(&Message::Interrupt { id, vector });
+            })),
+        );
     }
 
     /// The machine's counter on processor `id`, and the server's then.
