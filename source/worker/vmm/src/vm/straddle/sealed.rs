@@ -238,6 +238,7 @@ mod tests {
         let lending = std::thread::spawn(move || {
             let (mut stream, place) = let_in(lender.accept().unwrap().0, &secret).unwrap();
             assert_eq!(place, PLACE);
+            stream.write_all(&[1]).unwrap();
             let mut heard = Vec::new();
             stream.read_to_end(&mut heard).unwrap();
             heard
@@ -246,6 +247,8 @@ mod tests {
         for _ in 0..100 {
             home.write_all(words).unwrap();
         }
+        // A connection that is over cannot be sealed any more: the lender says when it has.
+        home.read_exact(&mut [0]).unwrap();
         home.shutdown(std::net::Shutdown::Write).unwrap();
         assert_eq!(lending.join().unwrap(), words.repeat(100));
         drop(home);

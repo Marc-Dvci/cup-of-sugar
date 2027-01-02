@@ -1,6 +1,6 @@
-From 7cefaa99ba385be9392b0678dc4ca58a0d4a4eeb Mon Sep 17 00:00:00 2001
+From eecfc179ceb3e870f91f104738485bad890d6f5c Mon Sep 17 00:00:00 2001
 From: Marc Donovici <Marc-Dvci@users.noreply.github.com>
-Date: Sat, 2 Jan 2027 13:26:38 +0100
+Date: Sat, 2 Jan 2027 13:47:24 +0100
 Subject: [PATCH 4/6] The cluster agrees what a machine borrows, by rules 17
 
 ---

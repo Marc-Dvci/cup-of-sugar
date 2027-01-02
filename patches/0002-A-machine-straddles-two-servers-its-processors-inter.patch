@@ -1,6 +1,6 @@
-From eb1986d637b3c01b38eb9cffd3226385940dc617 Mon Sep 17 00:00:00 2001
+From 188f4e133b6add0988bf0205124acd93d3509961 Mon Sep 17 00:00:00 2001
 From: Marc Donovici <Marc-Dvci@users.noreply.github.com>
-Date: Sat, 2 Jan 2027 13:26:37 +0100
+Date: Sat, 2 Jan 2027 13:47:24 +0100
 Subject: [PATCH 2/6] A machine straddles two servers: its processors,
  interrupts, devices and clock
 
@@ -30,7 +30,7 @@ Subject: [PATCH 2/6] A machine straddles two servers: its processors,
  worker/vmm/src/vm/straddle/home.rs           | 920 +++++++++++++++++++
  worker/vmm/src/vm/straddle/joint.rs          | 238 +++++
  worker/vmm/src/vm/straddle/mod.rs            | 226 +++++
- worker/vmm/src/vm/straddle/sealed.rs         | 276 ++++++
+ worker/vmm/src/vm/straddle/sealed.rs         | 279 ++++++
  worker/vmm/src/vm/straddle/settle.rs         | 527 +++++++++++
  worker/vmm/src/vm/straddle/stand_in.rs       | 245 +++++
  worker/vmm/src/vm/straddle/stand_in_tests.rs | 267 ++++++
@@ -69,7 +69,7 @@ Subject: [PATCH 2/6] A machine straddles two servers: its processors,
  worker/vmm/tests/saved_across.rs             |   2 +
  worker/vmm/tests/throughput.rs               |   2 +
  worker/vmm/tests/up.rs                       |   2 +
- 64 files changed, 7248 insertions(+), 103 deletions(-)
+ 64 files changed, 7251 insertions(+), 103 deletions(-)
  create mode 100644 worker/vmm/examples/drive.rs
  create mode 100644 worker/vmm/src/orders/straddle.rs
  create mode 100644 worker/vmm/src/vm/arch/x86_64/ioapic.rs
@@ -5380,10 +5380,10 @@ index 000000000..6b86f7ad3
 +}
 diff --git a/worker/vmm/src/vm/straddle/sealed.rs b/worker/vmm/src/vm/straddle/sealed.rs
 new file mode 100644
-index 000000000..4f00d2d75
+index 000000000..a197cc298
 --- /dev/null
 +++ b/worker/vmm/src/vm/straddle/sealed.rs
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,279 @@
 +//! How a connection between a machine's home and its lender is made, and sealed.
 +//!
 +//! What goes by them is the machine: its memory and its processors. So each end shows
@@ -5624,6 +5624,7 @@ index 000000000..4f00d2d75
 +        let lending = std::thread::spawn(move || {
 +            let (mut stream, place) = let_in(lender.accept().unwrap().0, &secret).unwrap();
 +            assert_eq!(place, PLACE);
++            stream.write_all(&[1]).unwrap();
 +            let mut heard = Vec::new();
 +            stream.read_to_end(&mut heard).unwrap();
 +            heard
@@ -5632,6 +5633,8 @@ index 000000000..4f00d2d75
 +        for _ in 0..100 {
 +            home.write_all(words).unwrap();
 +        }
++        // A connection that is over cannot be sealed any more: the lender says when it has.
++        home.read_exact(&mut [0]).unwrap();
 +        home.shutdown(std::net::Shutdown::Write).unwrap();
 +        assert_eq!(lending.join().unwrap(), words.repeat(100));
 +        drop(home);

@@ -1,6 +1,6 @@
-From 2b5903739e9a672f7a5dcabbfe2b68529c4a124f Mon Sep 17 00:00:00 2001
+From 8fcf0707c182f26ff376b17f1607d5ebb3e29e11 Mon Sep 17 00:00:00 2001
 From: Marc Donovici <Marc-Dvci@users.noreply.github.com>
-Date: Sat, 2 Jan 2027 13:26:38 +0100
+Date: Sat, 2 Jan 2027 13:47:24 +0100
 Subject: [PATCH 5/6] machine borrow and give-back: the API, the Rust SDK and
  vx
 
